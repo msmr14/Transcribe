@@ -23,7 +23,7 @@ strip -x "$APP_BUNDLE/Contents/MacOS/TranscribeApp"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$ROOT_DIR/Resources/stt_worker.py" "$APP_BUNDLE/Contents/Resources/stt_worker.py"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-cp "$ROOT_DIR/Resources/AppIconDark.icns" "$APP_BUNDLE/Contents/Resources/AppIconDark.icns"
+rm -f "$APP_BUNDLE/Contents/Resources/AppIconDark.icns"
 chmod +x "$APP_BUNDLE/Contents/Resources/stt_worker.py"
 
 codesign --force --deep --sign - "$APP_BUNDLE"

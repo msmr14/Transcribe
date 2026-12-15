@@ -17,7 +17,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var hotKeyManager: GlobalHotKeyManager?
-    private var appearanceObservation: NSKeyValueObservation?
     private var pendingTrigger: PendingTrigger?
 
     var onRequestShowWindow: (() -> Void)?
@@ -25,13 +24,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
-
-        updateAdaptiveAppIcon()
-        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in
-            Task { @MainActor in
-                self.updateAdaptiveAppIcon()
-            }
-        }
 
         hotKeyManager = GlobalHotKeyManager { [weak self] in
             HapticEngine.shared.summon()
@@ -54,15 +46,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
         } else {
             onRequestShowWindow?()
-        }
-    }
-
-    private func updateAdaptiveAppIcon() {
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let iconName = isDark ? "AppIconDark" : "AppIcon"
-        if let url = Bundle.main.url(forResource: iconName, withExtension: "icns"),
-           let image = NSImage(contentsOf: url) {
-            NSApp.applicationIconImage = image
         }
     }
 
