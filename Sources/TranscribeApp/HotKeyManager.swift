@@ -12,7 +12,7 @@ final class GlobalHotKeyManager {
     private var lastCmdRTime: Date?
     private let onTrigger: () -> Void
 
-    private static var activeInstance: GlobalHotKeyManager?
+    private static weak var activeInstance: GlobalHotKeyManager?
 
     init(onTrigger: @escaping () -> Void) {
         self.onTrigger = onTrigger

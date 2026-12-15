@@ -175,28 +175,3 @@ final class HapticEngine: ObservableObject {
         }
     }
 }
-
-@MainActor
-private final class HoverBox: ObservableObject {
-    @Published var isHovered = false
-}
-
-private struct HapticHoverModifier: ViewModifier {
-    @StateObject private var box = HoverBox()
-
-    func body(content: Content) -> some View {
-        content
-            .onHover { hovering in
-                if hovering && !box.isHovered {
-                    HapticEngine.shared.hoverControl()
-                }
-                box.isHovered = hovering
-            }
-    }
-}
-
-extension View {
-    func hapticHover() -> some View {
-        modifier(HapticHoverModifier())
-    }
-}

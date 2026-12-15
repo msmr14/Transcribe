@@ -7,12 +7,13 @@ SDK_PATH="$(xcrun --show-sdk-path)"
 
 echo "Building Transcribe.app against SDK: $SDK_PATH"
 
+rm -rf "$APP_BUNDLE/Contents/Resources/__pycache__"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 swiftc -O -whole-module-optimization -cross-module-optimization \
   -Xlinker -dead_strip \
   -sdk "$SDK_PATH" \
-  -target arm64-apple-macosx26.0 \
+  -target arm64-apple-macosx27.2 \
   -parse-as-library \
   "$ROOT_DIR"/Sources/TranscribeApp/*.swift \
   -o "$APP_BUNDLE/Contents/MacOS/TranscribeApp"

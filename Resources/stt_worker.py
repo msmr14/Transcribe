@@ -27,7 +27,7 @@ def preprocess_audio_to_wav(audio_path, remove_silence=True):
     os.close(fd)
     af_chain = "highpass=f=80,lowpass=f=7600,dynaudnorm=f=200:g=15:p=0.85:m=5"
     if remove_silence:
-        af_chain += ",silenceremove=stop_periods=-1:stop_duration=0.8:stop_threshold=-40dB"
+        af_chain += ",silenceremove=stop_periods=-1:stop_duration=1.2:stop_threshold=-50dB"
     try:
         res = subprocess.run(
             [

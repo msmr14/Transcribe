@@ -1,6 +1,6 @@
 import Foundation
 
-enum TranscriptionFormat: String, CaseIterable, Identifiable {
+enum TranscriptionFormat: String, CaseIterable, Identifiable, Codable {
     case txt
     case srt
 
@@ -8,7 +8,7 @@ enum TranscriptionFormat: String, CaseIterable, Identifiable {
     var displayName: String { rawValue.uppercased() }
 }
 
-enum TranscriptionLanguage: String, CaseIterable, Identifiable {
+enum TranscriptionLanguage: String, CaseIterable, Identifiable, Codable {
     case auto
     case ru
     case en
@@ -44,7 +44,7 @@ enum TranscriptionError: LocalizedError {
         case .cancelled:
             return "Транскрибация отменена"
         case .processFailed(let details):
-            return "Ошибка транскрибации: \(details)"
+            return details
         }
     }
 }
@@ -59,7 +59,6 @@ private struct WorkerResponse: Decodable {
 final class TranscriptionService: ObservableObject {
     @Published var isTranscribing = false
     @Published var statusLine: String = ""
-    @Published var liveText: String = ""
 
     private static func resolveMlxAudioPythonPath() -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -103,11 +102,17 @@ final class TranscriptionService: ObservableObject {
     }
 
     func shutdown() {
-        if let proc = workerProcess, proc.isRunning {
-            proc.terminate()
-        }
+        let proc = workerProcess
         workerProcess = nil
         isWorkerReady = false
+        stdoutBuffer.removeAll(keepingCapacity: false)
+        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        try? stdinPipe?.fileHandleForWriting.close()
+        stdinPipe = nil
+        stdoutPipe = nil
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
     }
 
     private func resolveWorkerScriptPath() -> String {
@@ -153,34 +158,40 @@ final class TranscriptionService: ObservableObject {
             if data.isEmpty { handle.readabilityHandler = nil }
         }
 
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self, weak proc] handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
                 return
             }
-            Task { @MainActor [weak self] in
-                self?.handleStdoutChunk(data)
+            Task { @MainActor [weak self, weak proc] in
+                guard let self, let proc, self.workerProcess === proc else { return }
+                self.handleStdoutChunk(data)
             }
         }
 
-        proc.terminationHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+        proc.terminationHandler = { [weak self, weak proc] _ in
+            Task { @MainActor [weak self, weak proc] in
+                guard let self, let proc, self.workerProcess === proc else { return }
                 self.isWorkerReady = false
                 self.workerProcess = nil
+                self.stdinPipe = nil
+                self.stdoutPipe = nil
+                self.stdoutBuffer.removeAll(keepingCapacity: false)
                 if let cont = self.pendingContinuation {
                     self.pendingContinuation = nil
-                    cont.resume(throwing: TranscriptionError.cancelled)
-                }
-                for cont in self.readyContinuations {
                     cont.resume(throwing: TranscriptionError.processFailed("Воркер неожиданно завершился"))
                 }
+                let waiters = self.readyContinuations
                 self.readyContinuations.removeAll()
+                for cont in waiters {
+                    cont.resume(throwing: TranscriptionError.processFailed("Воркер неожиданно завершился"))
+                }
             }
         }
 
         do {
+            stdoutBuffer.removeAll(keepingCapacity: false)
             try proc.run()
             self.workerProcess = proc
             self.stdinPipe = inPipe
@@ -188,6 +199,8 @@ final class TranscriptionService: ObservableObject {
             self.isWorkerReady = false
         } catch {
             self.workerProcess = nil
+            self.stdinPipe = nil
+            self.stdoutPipe = nil
         }
     }
 
@@ -213,12 +226,6 @@ final class TranscriptionService: ObservableObject {
                 for cont in waiters {
                     cont.resume()
                 }
-            case "chunk":
-                if let piece = resp.text, !piece.isEmpty {
-                    liveText += piece
-                }
-            case "polishing":
-                statusLine = "polishing"
             case "done":
                 if let cont = pendingContinuation {
                     pendingContinuation = nil
@@ -253,13 +260,14 @@ final class TranscriptionService: ObservableObject {
     }
 
     func cancel() {
-        if let proc = workerProcess, proc.isRunning {
-            proc.terminate()
-        }
-        workerProcess = nil
-        isWorkerReady = false
+        shutdown()
         if let cont = pendingContinuation {
             pendingContinuation = nil
+            cont.resume(throwing: TranscriptionError.cancelled)
+        }
+        let waiters = readyContinuations
+        readyContinuations.removeAll()
+        for cont in waiters {
             cont.resume(throwing: TranscriptionError.cancelled)
         }
     }
@@ -270,7 +278,6 @@ final class TranscriptionService: ObservableObject {
         language: TranscriptionLanguage = .auto
     ) async throws -> String {
         isTranscribing = true
-        liveText = ""
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled],
             reason: "Local speech transcription on Apple Silicon GPU"
@@ -278,7 +285,6 @@ final class TranscriptionService: ObservableObject {
         defer {
             ProcessInfo.processInfo.endActivity(activity)
             isTranscribing = false
-            liveText = ""
         }
 
         try await ensureWorkerReady()
@@ -304,9 +310,25 @@ final class TranscriptionService: ObservableObject {
 
         statusLine = "transcribing"
 
+        do {
+            try writeToWorker(lineData)
+        } catch {
+            // Worker may have exited due to idle timeout right before write; restart once
+            shutdown()
+            try await ensureWorkerReady()
+            statusLine = "transcribing"
+            try writeToWorker(lineData)
+        }
+
         return try await withCheckedThrowingContinuation { continuation in
             self.pendingContinuation = continuation
-            self.stdinPipe?.fileHandleForWriting.write(lineData)
         }
+    }
+
+    private func writeToWorker(_ data: Data) throws {
+        guard let handle = stdinPipe?.fileHandleForWriting else {
+            throw TranscriptionError.processFailed("Канал связи с воркером закрыт")
+        }
+        try handle.write(contentsOf: data)
     }
 }

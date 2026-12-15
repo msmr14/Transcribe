@@ -2,6 +2,102 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
 
+struct QueuedFile {
+    let url: URL
+    let displayName: String
+    let cleanupAfter: Bool
+}
+
+struct BatchResultItem: Identifiable, Equatable {
+    let id: UUID
+    let fileName: String
+    var text: String
+    let format: TranscriptionFormat
+    let historyID: UUID?
+    let sourceURL: URL?
+}
+
+struct TranscriptDocument: FileDocument {
+    static var readableContentTypes: [UTType] {
+        var types: [UTType] = [.plainText]
+        if let srt = UTType(filenameExtension: "srt") {
+            types.append(srt)
+        }
+        return types
+    }
+
+    var text: String
+
+    init(text: String) {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        if let data = configuration.file.regularFileContents,
+           let str = String(data: data, encoding: .utf8) {
+            self.text = str
+        } else {
+            self.text = ""
+        }
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+struct DroppedMediaFile: Transferable {
+    let url: URL
+    let displayName: String
+    let cleanupAfter: Bool
+
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation { (url: URL) in
+            DroppedMediaFile(url: url, displayName: url.lastPathComponent, cleanupAfter: false)
+        }
+        FileRepresentation(importedContentType: .audio) { received in
+            try Self.importReceivedFile(received)
+        }
+        FileRepresentation(importedContentType: .movie) { received in
+            try Self.importReceivedFile(received)
+        }
+    }
+
+    private static func importReceivedFile(_ received: ReceivedTransferredFile) throws -> DroppedMediaFile {
+        let name = received.file.lastPathComponent
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + "_" + name)
+        try FileManager.default.copyItem(at: received.file, to: dest)
+        return DroppedMediaFile(url: dest, displayName: name, cleanupAfter: true)
+    }
+}
+
+enum MediaFileFilter {
+    private static let allowedExtensions: Set<String> = [
+        "m4a", "mp3", "wav", "aiff", "aif", "aifc", "ogg", "oga", "opus",
+        "flac", "aac", "wma", "caf", "amr", "alac", "mp2", "mka",
+        "mp4", "mov", "mkv", "webm", "avi", "m4v", "ts", "mts", "m2ts",
+        "mpg", "mpeg", "3gp", "3g2", "flv", "wmv", "ogv"
+    ]
+
+    static func isSupported(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            return false
+        }
+        let ext = url.pathExtension.lowercased()
+        guard !ext.isEmpty else { return false }
+        if allowedExtensions.contains(ext) {
+            return true
+        }
+        if let type = UTType(filenameExtension: ext) {
+            return type.conforms(to: .audio) || type.conforms(to: .movie) || type.conforms(to: .audiovisualContent)
+        }
+        return false
+    }
+}
+
 enum ViewState {
     case idle
     case processing(fileName: String, startedAt: Date)
@@ -33,22 +129,40 @@ final class ContentViewModel: ObservableObject {
         }
     }
     @Published var resultText: String = ""
+    @Published var resultFormat: TranscriptionFormat = .txt
     @Published var currentFileURL: URL?
+    @Published var currentHistoryID: UUID?
+    @Published var batchResults: [BatchResultItem] = []
+    @Published var selectedBatchItemID: UUID?
     @Published var isDropTargeted = false
+    @Published var isHistoryPresented = false
+    @Published var isFileImporterPresented = false
+    @Published var isFileExporterPresented = false
+    @Published var isFindPresented = false
     @Published var copied = false
     @Published var errorMessage: String?
+    @Published var queueCurrent: Int = 0
+    @Published var queueTotal: Int = 0
 
     private var originalResultText: String = ""
-    var onOpenFile: ((URL) -> Void)?
+    private var copiedResetTask: Task<Void, Never>?
+    private var pendingQueue: [QueuedFile] = []
+    private var isQueueRunning = false
+    var onOpenFiles: (([URL]) -> Void)?
 
     init() {
         let savedUI = UserDefaults.standard.string(forKey: "uiLanguage") ?? UILanguage.system.rawValue
         self.uiLanguage = UILanguage(rawValue: savedUI) ?? .system
-        self.language = .auto
+
+        let savedLang = UserDefaults.standard.string(forKey: "transcriptionLanguage") ?? TranscriptionLanguage.auto.rawValue
+        self.language = TranscriptionLanguage(rawValue: savedLang) ?? .auto
+
         let savedFmt = UserDefaults.standard.string(forKey: "transcriptionFormat") ?? TranscriptionFormat.txt.rawValue
         self.format = TranscriptionFormat(rawValue: savedFmt) ?? .txt
+
         let savedFont = UserDefaults.standard.double(forKey: "resultFontSize")
         self.fontSize = savedFont > 0 ? savedFont : 13
+
         if UserDefaults.standard.object(forKey: "autoCopyEnabled") == nil {
             self.autoCopyEnabled = true
         } else {
@@ -70,24 +184,169 @@ final class ContentViewModel: ObservableObject {
         resultText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func setResult(text: String, fileName: String) {
+    var exportContentType: UTType {
+        UTType(filenameExtension: resultFormat.rawValue) ?? .plainText
+    }
+
+    var exportDefaultFilename: String {
+        guard case .result(let fileName) = state else { return "Transcript" }
+        return URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+    }
+
+    func setResult(
+        text: String,
+        fileName: String,
+        format: TranscriptionFormat,
+        historyID: UUID?,
+        sourceURL: URL?
+    ) {
+        batchResults = []
+        selectedBatchItemID = nil
         originalResultText = text
         resultText = text
+        resultFormat = format
+        currentHistoryID = historyID
+        currentFileURL = sourceURL
         state = .result(fileName: fileName)
     }
 
-    func commitEdits(to vocabulary: VocabularyStore) {
+    func setBatchResults(_ items: [BatchResultItem], title: String) {
+        guard !items.isEmpty else { return }
+        if items.count == 1, let only = items.first {
+            setResult(
+                text: only.text,
+                fileName: only.fileName,
+                format: only.format,
+                historyID: only.historyID,
+                sourceURL: only.sourceURL
+            )
+            return
+        }
+        batchResults = items
+        selectedBatchItemID = nil
+        let combined = Self.combineBatch(items)
+        originalResultText = combined
+        resultText = combined
+        resultFormat = items.first?.format ?? .txt
+        currentHistoryID = nil
+        currentFileURL = nil
+        state = .result(fileName: title)
+    }
+
+    func selectBatchItem(
+        _ id: UUID?,
+        batchTitle: String,
+        vocabulary: VocabularyStore,
+        history: HistoryStore
+    ) {
+        guard batchResults.count > 1 else { return }
+        commitEdits(to: vocabulary, history: history)
+        selectedBatchItemID = id
+        if let id, let item = batchResults.first(where: { $0.id == id }) {
+            originalResultText = item.text
+            resultText = item.text
+            resultFormat = item.format
+            currentHistoryID = item.historyID
+            currentFileURL = item.sourceURL
+            state = .result(fileName: item.fileName)
+        } else {
+            let combined = Self.combineBatch(batchResults)
+            originalResultText = combined
+            resultText = combined
+            resultFormat = batchResults.first?.format ?? .txt
+            currentHistoryID = nil
+            currentFileURL = nil
+            state = .result(fileName: batchTitle)
+        }
+    }
+
+    static func combineBatch(_ items: [BatchResultItem]) -> String {
+        items.compactMap { item -> String? in
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return "— \(item.fileName) —\n\n\(trimmed)"
+        }
+        .joined(separator: "\n\n\n")
+    }
+
+    func openHistoryItem(
+        _ item: TranscriptionHistoryItem,
+        vocabulary: VocabularyStore,
+        history: HistoryStore
+    ) {
+        commitEdits(to: vocabulary, history: history)
+        copied = false
+        setResult(
+            text: item.text,
+            fileName: item.fileName,
+            format: item.format,
+            historyID: item.id,
+            sourceURL: item.sourceURL
+        )
+    }
+
+    func commitEdits(to vocabulary: VocabularyStore, history: HistoryStore) {
         guard hasResult, !originalResultText.isEmpty, resultText != originalResultText else { return }
-        vocabulary.learn(original: originalResultText, edited: resultText)
+        if selectedBatchItemID != nil || batchResults.isEmpty {
+            vocabulary.learn(original: originalResultText, edited: resultText)
+        }
+        if let historyID = currentHistoryID {
+            history.updateText(id: historyID, newText: resultText)
+        }
+        if let selectedID = selectedBatchItemID,
+           let idx = batchResults.firstIndex(where: { $0.id == selectedID }) {
+            batchResults[idx].text = resultText
+        }
         originalResultText = resultText
     }
 
+    func enqueue(_ files: [QueuedFile]) -> Bool {
+        guard !files.isEmpty else { return false }
+        pendingQueue.append(contentsOf: files)
+        if isQueueRunning {
+            queueTotal += files.count
+            return false
+        } else {
+            isQueueRunning = true
+            queueCurrent = 0
+            queueTotal = pendingQueue.count
+            return true
+        }
+    }
+
+    func nextQueuedFile() -> QueuedFile? {
+        guard !pendingQueue.isEmpty else { return nil }
+        queueCurrent += 1
+        return pendingQueue.removeFirst()
+    }
+
+    func finishQueue() {
+        isQueueRunning = false
+        queueCurrent = 0
+        queueTotal = 0
+    }
+
+    func clearQueue() {
+        for item in pendingQueue where item.cleanupAfter {
+            try? FileManager.default.removeItem(at: item.url)
+        }
+        pendingQueue.removeAll()
+        isQueueRunning = false
+        queueCurrent = 0
+        queueTotal = 0
+    }
+
     func reset() {
+        copiedResetTask?.cancel()
         copied = false
+        isFindPresented = false
         resultText = ""
         originalResultText = ""
         currentFileURL = nil
-        NSApp.keyWindow?.representedURL = nil
+        currentHistoryID = nil
+        batchResults = []
+        selectedBatchItemID = nil
+        clearQueue()
         state = .idle
     }
 
@@ -103,9 +362,11 @@ final class ContentViewModel: ObservableObject {
 
     func pasteFileFromClipboard() {
         let pb = NSPasteboard.general
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           let first = urls.first {
-            onOpenFile?(first)
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            let supported = urls.filter { MediaFileFilter.isSupported($0) }
+            if !supported.isEmpty {
+                onOpenFiles?(supported)
+            }
         }
     }
 
@@ -116,64 +377,44 @@ final class ContentViewModel: ObservableObject {
             HapticEngine.shared.copied()
         }
         copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        copiedResetTask?.cancel()
+        copiedResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
             self?.copied = false
         }
     }
 
     func presentOpenPanel() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.audio, .movie, .mpeg4Movie, .mpeg4Audio, .mp3, .wav, .aiff]
-        if let window = NSApp.keyWindow {
-            panel.beginSheetModal(for: window) { [weak self] response in
-                if response == .OK, let url = panel.url {
-                    DispatchQueue.main.async {
-                        self?.onOpenFile?(url)
-                    }
-                }
-            }
-        } else {
-            panel.begin { [weak self] response in
-                if response == .OK, let url = panel.url {
-                    DispatchQueue.main.async {
-                        self?.onOpenFile?(url)
-                    }
-                }
-            }
-        }
+        isFileImporterPresented = true
     }
 
     func saveResultToFile() {
-        guard case .result(let fileName) = state, !isResultEmpty else { return }
-        let baseName = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
-        let ext = format.rawValue
+        guard hasResult, !isResultEmpty else { return }
+        isFileExporterPresented = true
+    }
+}
 
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(baseName).\(ext)"
-        panel.allowedContentTypes = [.plainText]
-        panel.canCreateDirectories = true
-
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try resultText.write(to: url, atomically: true, encoding: .utf8)
-                HapticEngine.shared.saved()
-            } catch {
-                HapticEngine.shared.error()
-                errorMessage = error.localizedDescription
-            }
+private extension View {
+    @ViewBuilder
+    func optionalNavigationDocument(_ url: URL?) -> some View {
+        if let url {
+            self.navigationDocument(url)
+        } else {
+            self
         }
     }
 }
 
 struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var service: TranscriptionService
     @ObservedObject var recorder: AudioRecorder
     @ObservedObject var vocabulary: VocabularyStore
+    @ObservedObject var history: HistoryStore
     @ObservedObject var vm: ContentViewModel
+    let appDelegate: AppDelegate
 
     private var l10n: L10n { L10n(language: vm.uiLanguage) }
 
@@ -192,33 +433,187 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(toolbarTitle)
-        .onDrop(of: [.fileURL, .mpeg4Audio, .audio, .movie, .item], isTargeted: $vm.isDropTargeted) { providers in
-            guard !vm.isProcessing else { return false }
-            let accepted = handleDrop(providers: providers)
-            if accepted {
-                HapticEngine.shared.dropAccepted()
+        .navigationSubtitle(toolbarSubtitle)
+        .optionalNavigationDocument(vm.currentFileURL)
+        .toolbarTitleMenu {
+            if vm.hasResult && !recorder.isRecording {
+                if vm.batchResults.count > 1 {
+                    Picker(
+                        l10n.allFiles(vm.batchResults.count),
+                        selection: Binding<UUID?>(
+                            get: { vm.selectedBatchItemID },
+                            set: { newID in
+                                vm.selectBatchItem(
+                                    newID,
+                                    batchTitle: l10n.filesCountTitle(vm.batchResults.count),
+                                    vocabulary: vocabulary,
+                                    history: history
+                                )
+                            }
+                        )
+                    ) {
+                        Text(l10n.allFiles(vm.batchResults.count))
+                            .tag(UUID?.none)
+                        Divider()
+                        ForEach(vm.batchResults) { item in
+                            Text(item.fileName)
+                                .tag(Optional(item.id))
+                        }
+                    }
+                    .pickerStyle(.inline)
+
+                    Divider()
+                }
+
+                Button(l10n.saveResult, systemImage: "square.and.arrow.down") {
+                    vm.commitEdits(to: vocabulary, history: history)
+                    vm.saveResultToFile()
+                }
+                .disabled(vm.isResultEmpty)
+
+                if vm.currentFileURL != nil {
+                    Button(l10n.revealInFinder, systemImage: "folder") {
+                        vm.revealCurrentFileInFinder()
+                    }
+                }
+
+                Divider()
+
+                Button(l10n.newFile, systemImage: "plus") {
+                    vm.commitEdits(to: vocabulary, history: history)
+                    vm.reset()
+                }
             }
-            return accepted
         }
-        .onChange(of: vm.isDropTargeted) { _, targeted in
-            if targeted && !vm.isProcessing {
+        .toolbar {
+            if vm.hasResult && !recorder.isRecording {
+                ToolbarItemGroup(placement: .automatic) {
+                    Button {
+                        vm.commitEdits(to: vocabulary, history: history)
+                        vm.reset()
+                    } label: {
+                        Label(l10n.newFile, systemImage: "plus")
+                    }
+                    .help("\(l10n.newFile) (⌘N)")
+
+                    if !vm.isResultEmpty {
+                        ShareLink(item: vm.resultText) {
+                            Label(l10n.shareHelp, systemImage: "square.and.arrow.up")
+                        }
+                        .help(l10n.shareHelp)
+                    }
+
+                    Button {
+                        vm.commitEdits(to: vocabulary, history: history)
+                        vm.saveResultToFile()
+                    } label: {
+                        Label(l10n.saveResult, systemImage: "square.and.arrow.down")
+                    }
+                    .help(l10n.saveHelp)
+                    .disabled(vm.isResultEmpty)
+                }
+                .visibilityPriority(.low)
+
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        vm.commitEdits(to: vocabulary, history: history)
+                        vm.copyToPasteboard(vm.resultText)
+                    } label: {
+                        Label(
+                            vm.copied ? l10n.copied : l10n.copy,
+                            systemImage: vm.copied ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                    .help("\(l10n.copy) (⇧⌘C)")
+                    .disabled(vm.isResultEmpty)
+                }
+                .visibilityPriority(.high)
+
+                ToolbarSpacer(.fixed)
+            }
+
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: $vm.isHistoryPresented) {
+                    Label(l10n.historyTitle, systemImage: "clock.arrow.circlepath")
+                }
+                .help("\(l10n.historyTitle) (⌘Y)")
+                .disabled(recorder.isRecording)
+            }
+            .visibilityPriority(.init(higherThan: .high))
+        }
+        .inspector(isPresented: $vm.isHistoryPresented) {
+            HistoryView(
+                history: history,
+                activeItemID: vm.currentHistoryID,
+                l10n: l10n,
+                onSelect: { item in
+                    vm.openHistoryItem(item, vocabulary: vocabulary, history: history)
+                },
+                onCopy: { item in
+                    vm.copyToPasteboard(item.text)
+                }
+            )
+            .inspectorColumnWidth(min: 230, ideal: 270, max: 360)
+        }
+        .fileImporter(
+            isPresented: $vm.isFileImporterPresented,
+            allowedContentTypes: [.audio, .movie, .mpeg4Audio, .mpeg4Movie, .mp3, .wav, .aiff],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                enqueueURLs(urls)
+            case .failure(let error):
+                HapticEngine.shared.error()
+                vm.errorMessage = error.localizedDescription
+            }
+        }
+        .fileExporter(
+            isPresented: $vm.isFileExporterPresented,
+            document: TranscriptDocument(text: vm.resultText),
+            contentType: vm.exportContentType,
+            defaultFilename: vm.exportDefaultFilename
+        ) { result in
+            switch result {
+            case .success:
+                HapticEngine.shared.saved()
+            case .failure(let error):
+                HapticEngine.shared.error()
+                vm.errorMessage = error.localizedDescription
+            }
+        }
+        .dropDestination(for: DroppedMediaFile.self) { droppedItems, _ in
+            guard !recorder.isRecording else { return false }
+            var accepted: [QueuedFile] = []
+            for item in droppedItems {
+                if MediaFileFilter.isSupported(item.url) {
+                    accepted.append(
+                        QueuedFile(
+                            url: item.url,
+                            displayName: item.displayName,
+                            cleanupAfter: item.cleanupAfter
+                        )
+                    )
+                } else if item.cleanupAfter {
+                    try? FileManager.default.removeItem(at: item.url)
+                }
+            }
+            guard !accepted.isEmpty else { return false }
+            HapticEngine.shared.dropAccepted()
+            enqueueAndStart(accepted)
+            return true
+        } isTargeted: { targeted in
+            vm.isDropTargeted = targeted
+            if targeted && !recorder.isRecording {
                 HapticEngine.shared.dropHoverEnter()
             }
         }
-        .sensoryFeedback(.levelChange, trigger: vm.isDropTargeted) { _, targeted in
-            targeted && !vm.isProcessing && HapticEngine.shared.isEnabled
-        }
-        .sensoryFeedback(.alignment, trigger: vm.copied) { _, isCopied in
-            isCopied && HapticEngine.shared.isEnabled
-        }
-        .sensoryFeedback(.levelChange, trigger: recorder.isRecording) { _, _ in
-            HapticEngine.shared.isEnabled
-        }
-        .sensoryFeedback(.levelChange, trigger: vm.fontSize) { _, _ in
-            HapticEngine.shared.isEnabled
+        .onChange(of: vm.isHistoryPresented) { _, presented in
+            if presented {
+                vm.commitEdits(to: vocabulary, history: history)
+            }
         }
         .onChange(of: vm.language) { _, _ in
             HapticEngine.shared.stepDetent()
@@ -227,8 +622,25 @@ struct ContentView: View {
             HapticEngine.shared.stepDetent()
         }
         .onAppear {
-            vm.onOpenFile = { url in
-                startTranscription(for: url, displayName: url.lastPathComponent, cleanupAfter: false)
+            appDelegate.onRequestShowWindow = {
+                openWindow(id: "main")
+            }
+            vm.onOpenFiles = { urls in
+                enqueueURLs(urls)
+            }
+            if let pending = appDelegate.consumePendingTrigger() {
+                switch pending {
+                case .openFiles(let urls):
+                    if !recorder.isRecording {
+                        enqueueURLs(urls)
+                    }
+                case .openPanel:
+                    if !recorder.isRecording {
+                        vm.presentOpenPanel()
+                    }
+                case .voiceRecord:
+                    toggleVoiceRecording()
+                }
             }
         }
         .alert(l10n.errorTitle, isPresented: Binding(
@@ -240,25 +652,30 @@ struct ContentView: View {
             Text(vm.errorMessage ?? "")
         }
         .onDisappear {
-            vm.commitEdits(to: vocabulary)
-            service.cancel()
+            vm.commitEdits(to: vocabulary, history: history)
         }
         .onReceive(NotificationCenter.default.publisher(for: .openAudioFileURL)) { note in
-            if let url = note.object as? URL, !vm.isProcessing {
-                startTranscription(for: url, displayName: url.lastPathComponent, cleanupAfter: false)
+            guard !recorder.isRecording else { return }
+            _ = appDelegate.consumePendingTrigger()
+            if let urls = note.object as? [URL], !urls.isEmpty {
+                enqueueURLs(urls)
+            } else if let url = note.object as? URL {
+                enqueueURLs([url])
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .triggerOpenPanel)) { _ in
-            if !vm.isProcessing && !recorder.isRecording {
+            if !recorder.isRecording {
+                _ = appDelegate.consumePendingTrigger()
                 vm.presentOpenPanel()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .triggerVoiceRecord)) { _ in
+            _ = appDelegate.consumePendingTrigger()
             toggleVoiceRecording()
         }
         .onReceive(NotificationCenter.default.publisher(for: .appWillTerminate)) { _ in
             recorder.cancelRecording()
-            vm.commitEdits(to: vocabulary)
+            vm.commitEdits(to: vocabulary, history: history)
             service.shutdown()
         }
     }
@@ -272,94 +689,82 @@ struct ContentView: View {
         }
     }
 
+    private var toolbarSubtitle: String {
+        guard vm.hasResult else { return "" }
+        if vm.batchResults.count > 1 {
+            if let selectedID = vm.selectedBatchItemID,
+               let index = vm.batchResults.firstIndex(where: { $0.id == selectedID }) {
+                return "\(l10n.queueProgress(current: index + 1, total: vm.batchResults.count)) · \(vm.resultFormat.displayName)"
+            }
+            return "\(l10n.allFiles(vm.batchResults.count)) · \(vm.resultFormat.displayName)"
+        }
+        return vm.resultFormat.displayName
+    }
+
     // MARK: - State 1: Idle / Drop Zone
 
     private var idleView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "waveform")
-                .font(.system(size: 30, weight: .light))
-                .foregroundStyle(vm.isDropTargeted ? Color.accentColor : .secondary)
+        ContentUnavailableView {
+            Label(l10n.dropPrompt, systemImage: "waveform")
+                .symbolEffect(.bounce, value: vm.isDropTargeted)
+        } actions: {
+            GlassEffectContainer {
+                HStack(spacing: 10) {
+                    Button(l10n.chooseFile) {
+                        vm.presentOpenPanel()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
 
-            Text(l10n.dropPrompt)
-                .font(.headline)
-                .foregroundStyle(.primary)
-
-            HStack(spacing: 10) {
-                Button(l10n.chooseFile) {
-                    vm.presentOpenPanel()
+                    Button {
+                        toggleVoiceRecording()
+                    } label: {
+                        Label(l10n.recordVoice, systemImage: "mic.fill")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.large)
+                    .help("\(l10n.recordVoice) (⌘R)")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .hapticHover()
-
-                Button {
-                    toggleVoiceRecording()
-                } label: {
-                    Image(systemName: "mic.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .hapticHover()
-                .help("\(l10n.recordVoice) (⌘R)")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(vm.isDropTargeted ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.025))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    vm.isDropTargeted ? Color.accentColor : Color.primary.opacity(0.12),
-                    style: StrokeStyle(lineWidth: 1.25, dash: [5, 4])
-                )
-        )
+        .background(vm.isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
     }
 
     // MARK: - State 1.5: Voice Recording
 
     private var recordingView: some View {
         let startedAt = recorder.recordingStartedAt ?? Date()
-        return VStack(spacing: 14) {
-            Spacer()
-
-            Circle()
-                .fill(Color.red)
-                .frame(width: 14, height: 14)
-
-            Text(l10n.recordingNow)
-                .font(.headline)
-                .foregroundStyle(.primary)
-
-            TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
-                let mins = elapsed / 60
-                let secs = elapsed % 60
-                Text(String(format: "%d:%02d", mins, secs))
-                    .font(.title3.monospacedDigit())
-                    .foregroundStyle(.secondary)
+        return ContentUnavailableView {
+            Label {
+                Text(l10n.recordingNow)
+            } icon: {
+                Image(systemName: "record.circle")
+                    .foregroundStyle(.red)
+                    .symbolEffect(.pulse, options: .repeating)
             }
+        } description: {
+            Text(startedAt, style: .timer)
+                .monospacedDigit()
+        } actions: {
+            GlassEffectContainer {
+                HStack(spacing: 10) {
+                    Button(l10n.cancel) {
+                        recorder.cancelRecording()
+                        HapticEngine.shared.cancelled()
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
+                    .keyboardShortcut(.cancelAction)
 
-            Spacer()
-
-            HStack(spacing: 10) {
-                Button(l10n.cancel) {
-                    recorder.cancelRecording()
-                    HapticEngine.shared.cancelled()
+                    Button(l10n.stopRecording) {
+                        finishVoiceRecording()
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .hapticHover()
-                .keyboardShortcut(.cancelAction)
-
-                Button(l10n.stopRecording) {
-                    finishVoiceRecording()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .hapticHover()
-                .keyboardShortcut(.defaultAction)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -386,90 +791,51 @@ struct ContentView: View {
         guard let url = recorder.stopRecording() else { return }
         HapticEngine.shared.recordStop()
         let title = l10n.isRu ? "Голосовая запись" : "Voice Recording"
-        startTranscription(for: url, displayName: title, cleanupAfter: true)
+        enqueueAndStart([QueuedFile(url: url, displayName: title, cleanupAfter: true)])
     }
 
-    // MARK: - State 2: Minimal Progress (with Live Streaming)
+    // MARK: - State 2: Progress
 
     private func processingView(fileName: String, startedAt: Date) -> some View {
-        let hasLiveText = !service.liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-        return VStack(spacing: 12) {
-            if hasLiveText {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-
-                    TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                        let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
-                        let mins = elapsed / 60
-                        let secs = elapsed % 60
-                        let timeString = String(format: "%d:%02d", mins, secs)
-                        Text("\(localizedStatus)  \(timeString)")
-                            .font(.subheadline)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer()
-                }
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(service.liveText)
-                            .font(.system(size: vm.fontSize))
-                            .lineSpacing(4)
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                            .id("liveBottom")
-                    }
-                    .onChange(of: service.liveText) { _, _ in
-                        proxy.scrollTo("liveBottom", anchor: .bottom)
-                    }
-                }
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(nsColor: .textBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                )
-            } else {
-                Spacer()
-
+        ContentUnavailableView {
+            VStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.regular)
 
                 Text(fileName)
                     .font(.headline)
-                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-
-                TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                    let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
-                    let mins = elapsed / 60
-                    let secs = elapsed % 60
-                    let timeString = String(format: "%d:%02d", mins, secs)
-                    Text("\(localizedStatus)  \(timeString)")
-                        .font(.subheadline)
+            }
+        } description: {
+            VStack(spacing: 8) {
+                if vm.queueTotal > 1 {
+                    Text(l10n.queueProgress(current: vm.queueCurrent, total: vm.queueTotal))
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+
+                    ProgressView(
+                        value: Double(max(0, vm.queueCurrent - 1)),
+                        total: Double(vm.queueTotal)
+                    )
+                    .progressViewStyle(.linear)
+                    .frame(maxWidth: 200)
                 }
 
-                Spacer()
+                HStack(spacing: 6) {
+                    Text(localizedStatus)
+                    Text(startedAt, style: .timer)
+                        .monospacedDigit()
+                }
             }
-
+        } actions: {
             Button(l10n.cancel) {
+                vm.clearQueue()
                 service.cancel()
                 vm.reset()
                 HapticEngine.shared.cancelled()
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.glass)
             .controlSize(.large)
-            .hapticHover()
             .keyboardShortcut(.cancelAction)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -479,175 +845,150 @@ struct ContentView: View {
         switch service.statusLine {
         case "loading": return l10n.loadingModel
         case "warming": return l10n.warmingUpModel
-        case "polishing": return l10n.polishing
         default: return l10n.transcribing
         }
     }
 
-    // MARK: - State 3: Clean Result
+    // MARK: - State 3: Result
 
+    @ViewBuilder
     private var resultView: some View {
-        let isEmpty = vm.isResultEmpty
-
-        return VStack(spacing: 14) {
-            Group {
-                if isEmpty {
-                    VStack {
-                        Spacer()
-                        Text(l10n.noSpeechDetected)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    TextEditor(text: $vm.resultText)
-                        .font(vm.format == .srt
-                              ? .system(size: vm.fontSize, design: .monospaced)
-                              : .system(size: vm.fontSize))
-                        .lineSpacing(4)
-                        .scrollContentBackground(.hidden)
-                        .padding(10)
-                }
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor))
+        if vm.isResultEmpty {
+            ContentUnavailableView(
+                l10n.noSpeechDetected,
+                systemImage: "waveform.slash"
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-            )
-
-            HStack(spacing: 10) {
-                Button(l10n.newFile) {
-                    vm.commitEdits(to: vocabulary)
-                    vm.reset()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .hapticHover()
-
-                Spacer()
-
-                if !isEmpty {
-                    ShareLink(item: vm.resultText) {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .hapticHover()
-                    .help(l10n.shareHelp)
-                }
-
-                Button {
-                    vm.commitEdits(to: vocabulary)
-                    vm.saveResultToFile()
-                } label: {
-                    Image(systemName: "square.and.arrow.down")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .hapticHover()
-                .help(l10n.saveHelp)
-                .disabled(isEmpty)
-
-                Button {
-                    vm.commitEdits(to: vocabulary)
-                    vm.copyToPasteboard(vm.resultText)
-                } label: {
-                    Label(vm.copied ? l10n.copied : l10n.copy, systemImage: vm.copied ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .hapticHover()
-                .disabled(isEmpty)
-                .draggable(vm.resultText)
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            TextEditor(text: $vm.resultText)
+                .font(vm.resultFormat == .srt
+                      ? .system(size: vm.fontSize, design: .monospaced)
+                      : .system(size: vm.fontSize))
+                .lineSpacing(4)
+                .contentMargins(14)
+                .scrollEdgeEffectStyle(.soft, for: .all)
+                .findNavigator(isPresented: $vm.isFindPresented)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    // MARK: - Drop & Transcription
+    // MARK: - Transcription Queue
 
-    private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil) else {
-                    return
-                }
-                DispatchQueue.main.async {
-                    startTranscription(for: url, displayName: url.lastPathComponent, cleanupAfter: false)
-                }
-            }
-            return true
-        }
-
-        let fallbackTypes: [UTType] = [.mpeg4Audio, .audio, .movie, .item]
-        for type in fallbackTypes {
-            if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(type.identifier) }) {
-                provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { tempURL, _ in
-                    guard let tempURL else { return }
-                    let originalName = tempURL.lastPathComponent
-                    let destURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString + "_" + originalName)
-                    do {
-                        try FileManager.default.copyItem(at: tempURL, to: destURL)
-                        DispatchQueue.main.async {
-                            startTranscription(for: destURL, displayName: originalName, cleanupAfter: true)
-                        }
-                    } catch {
-                        return
-                    }
-                }
-                return true
-            }
-        }
-
-        return false
+    private func enqueueURLs(_ urls: [URL]) {
+        let items = urls
+            .filter { MediaFileFilter.isSupported($0) }
+            .map { QueuedFile(url: $0, displayName: $0.lastPathComponent, cleanupAfter: false) }
+        enqueueAndStart(items)
     }
 
-    private func startTranscription(for url: URL, displayName: String, cleanupAfter: Bool) {
-        vm.commitEdits(to: vocabulary)
+    private func enqueueAndStart(_ items: [QueuedFile]) {
+        guard !items.isEmpty else { return }
+        let shouldStartLoop = vm.enqueue(items)
+        guard shouldStartLoop else { return }
+
+        vm.commitEdits(to: vocabulary, history: history)
         vm.copied = false
-        vm.currentFileURL = cleanupAfter ? nil : url
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-            vm.state = .processing(fileName: displayName, startedAt: Date())
-        }
-        NSApp.keyWindow?.representedURL = cleanupAfter ? nil : url
-        let selectedLang = vm.language
-        let selectedFormat = vm.format
+
         Task {
+            await processQueue()
+        }
+    }
+
+    private func processQueue() async {
+        var completedItems: [BatchResultItem] = []
+        var errors: [String] = []
+        var wasCancelled = false
+
+        while let item = vm.nextQueuedFile() {
+            let persistedSourceURL = item.cleanupAfter ? nil : item.url
+            vm.currentFileURL = persistedSourceURL
+            vm.currentHistoryID = nil
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                vm.state = .processing(fileName: item.displayName, startedAt: Date())
+            }
+
+            let selectedLang = vm.language
+            let selectedFormat = vm.format
+            let didAccessSecurityScope = item.url.startAccessingSecurityScopedResource()
+
             defer {
-                if cleanupAfter {
-                    try? FileManager.default.removeItem(at: url)
+                if didAccessSecurityScope {
+                    item.url.stopAccessingSecurityScopedResource()
+                }
+                if item.cleanupAfter {
+                    try? FileManager.default.removeItem(at: item.url)
                 }
             }
+
             do {
                 let rawText = try await service.transcribe(
-                    fileURL: url,
+                    fileURL: item.url,
                     format: selectedFormat,
                     language: selectedLang
                 )
                 let cleaned = selectedFormat == .txt
                     ? vocabulary.processTranscription(rawText, language: selectedLang)
                     : rawText
-                vm.setResult(text: cleaned, fileName: displayName)
-                if vm.autoCopyEnabled && !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    vm.copyToPasteboard(cleaned, silent: true)
-                }
-                HapticEngine.shared.transcriptionSuccess()
-                if !NSApp.isActive {
-                    NSApp.requestUserAttention(.informationalRequest)
-                }
+
+                let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                let historyID: UUID? = trimmed.isEmpty ? nil : history.add(
+                    fileName: item.displayName,
+                    sourceURL: persistedSourceURL,
+                    text: cleaned,
+                    format: selectedFormat,
+                    language: selectedLang
+                ).id
+
+                completedItems.append(
+                    BatchResultItem(
+                        id: UUID(),
+                        fileName: item.displayName,
+                        text: cleaned,
+                        format: selectedFormat,
+                        historyID: historyID,
+                        sourceURL: persistedSourceURL
+                    )
+                )
             } catch TranscriptionError.cancelled {
-                NSApp.keyWindow?.representedURL = nil
-                vm.state = .idle
+                wasCancelled = true
+                vm.clearQueue()
+                break
             } catch {
-                NSApp.keyWindow?.representedURL = nil
-                HapticEngine.shared.error()
-                vm.errorMessage = error.localizedDescription
-                vm.state = .idle
+                errors.append("\(item.displayName): \(error.localizedDescription)")
+            }
+        }
+
+        vm.finishQueue()
+
+        if wasCancelled {
+            vm.currentFileURL = nil
+            vm.state = .idle
+            return
+        }
+
+        if !completedItems.isEmpty {
+            vm.setBatchResults(completedItems, title: l10n.filesCountTitle(completedItems.count))
+            if vm.autoCopyEnabled && !vm.isResultEmpty {
+                vm.copyToPasteboard(vm.resultText, silent: true)
+            }
+            HapticEngine.shared.transcriptionSuccess()
+            if !NSApp.isActive {
+                NSApp.requestUserAttention(.informationalRequest)
+            }
+        } else {
+            vm.currentFileURL = nil
+            vm.state = .idle
+        }
+
+        if !errors.isEmpty {
+            HapticEngine.shared.error()
+            if errors.count <= 3 {
+                vm.errorMessage = errors.joined(separator: "\n")
+            } else {
+                let preview = errors.prefix(3).joined(separator: "\n")
+                let more = errors.count - 3
+                let suffix = l10n.isRu ? "…и ещё \(more)" : "…and \(more) more"
+                vm.errorMessage = "\(preview)\n\(suffix)"
             }
         }
     }

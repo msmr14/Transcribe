@@ -59,6 +59,11 @@ struct L10n {
     var quitApp: String { isRu ? "Завершить Transcribe" : "Quit Transcribe" }
     var openVocabulary: String { isRu ? "Открыть словарь…" : "Show Vocabulary…" }
     var resetVocabulary: String { isRu ? "Сбросить словарь" : "Reset Vocabulary" }
+    var vocabularyLabel: String { isRu ? "Словарь" : "Vocabulary" }
+    var selfLearningSection: String { isRu ? "Самообучение" : "Self-Learning" }
+    var generalSection: String { isRu ? "Основные" : "General" }
+    var findInText: String { isRu ? "Найти в тексте…" : "Find in Text…" }
+    var moreActions: String { isRu ? "Действия" : "More" }
     var cancelTranscription: String { isRu ? "Отменить транскрибацию" : "Cancel Transcription" }
     var autoDetect: String { isRu ? "Автоопределение" : "Auto-detect" }
 
@@ -73,6 +78,10 @@ struct L10n {
     var polishing: String { isRu ? "ИИ-коррекция текста…" : "AI polishing text…" }
     var cancel: String { isRu ? "Отмена" : "Cancel" }
 
+    func queueProgress(current: Int, total: Int) -> String {
+        isRu ? "Файл \(current) из \(total)" : "File \(current) of \(total)"
+    }
+
     // Result
     var noSpeechDetected: String { isRu ? "Текст не распознан" : "No speech detected" }
     var saveHelp: String { isRu ? "Сохранить файл (⌘S)" : "Save file (⌘S)" }
@@ -80,7 +89,37 @@ struct L10n {
     var copy: String { isRu ? "Копировать" : "Copy" }
     var copied: String { isRu ? "Скопировано" : "Copied" }
 
+    func allFiles(_ count: Int) -> String {
+        isRu ? "Все файлы (\(count))" : "All Files (\(count))"
+    }
+
+    func filesCountTitle(_ count: Int) -> String {
+        if isRu {
+            let mod10 = count % 10
+            let mod100 = count % 100
+            if mod10 == 1 && mod100 != 11 { return "\(count) файл" }
+            if (2...4).contains(mod10) && !(12...14).contains(mod100) { return "\(count) файла" }
+            return "\(count) файлов"
+        }
+        return count == 1 ? "1 file" : "\(count) files"
+    }
+
     // Alerts & Errors
     var errorTitle: String { isRu ? "Ошибка транскрибации" : "Transcription Failed" }
     var ok: String { "OK" }
+
+    // History
+    var historyTitle: String { isRu ? "История" : "History" }
+    var showHistory: String { isRu ? "История транскрибаций…" : "Transcription History…" }
+    var recentMenu: String { isRu ? "Недавние" : "Recent" }
+    var historyEmpty: String { isRu ? "История пуста" : "No transcriptions yet" }
+    var historySearchPlaceholder: String { isRu ? "Поиск по истории…" : "Search history…" }
+    var historyNoMatches: String { isRu ? "Ничего не найдено" : "No matches found" }
+    var clearHistory: String { isRu ? "Очистить" : "Clear" }
+    var clearHistoryConfirmTitle: String { isRu ? "Очистить всю историю?" : "Clear all history?" }
+    var clearHistoryConfirmMessage: String { isRu ? "Все сохранённые транскрибации будут удалены без возможности восстановления." : "All saved transcriptions will be permanently deleted." }
+    var deleteItem: String { isRu ? "Удалить" : "Delete" }
+    var openHistoryItem: String { isRu ? "Открыть" : "Open" }
+    var done: String { isRu ? "Готово" : "Done" }
+    var showHistoryFile: String { isRu ? "Показать файл истории…" : "Show History File…" }
 }

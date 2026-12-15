@@ -42,12 +42,6 @@ final class VocabularyStore: ObservableObject {
     var termsCount: Int { data.terms.count }
     var replacementsCount: Int { data.replacements.count }
 
-    /// Hotwords passed directly to Qwen3-ASR `hotwords` parameter
-    var asrHotwords: [String] {
-        guard isEnabled, !data.terms.isEmpty else { return [] }
-        return Array(data.terms.suffix(60))
-    }
-
     /// Applies learned replacements and lightweight macOS NSSpellChecker artifact cleanup
     func processTranscription(_ text: String, language: TranscriptionLanguage) -> String {
         guard isEnabled, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -92,8 +86,11 @@ final class VocabularyStore: ObservableObject {
             let word = nsText.substring(with: range)
             offset = range.location + range.length
 
-            // Skip short tokens, numbers, ALL-CAPS acronyms, or known user terms
-            if word.count < 4 || word == word.uppercased() || data.terms.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
+            // Skip short tokens, numbers, ALL-CAPS acronyms, mixed-script/digit tokens, or known user terms
+            if word.count < 4
+                || word == word.uppercased()
+                || word.rangeOfCharacter(from: .decimalDigits) != nil
+                || data.terms.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
                 continue
             }
 
@@ -163,11 +160,12 @@ final class VocabularyStore: ObservableObject {
         let origTokens = tokenizeWords(original)
         let editTokens = tokenizeWords(edited)
 
-        // Same-length alignment catches direct word corrections cleanly without false positives
+        // Same-length alignment catches direct word corrections cleanly without false positives.
+        // Require length >= 4 so short pronouns/prepositions (e.g. "он"/"она") are never globally overwritten.
         if origTokens.count == editTokens.count {
             var changed = false
             for (oldWord, newWord) in zip(origTokens, editTokens) {
-                if oldWord != newWord, oldWord.count >= 2, newWord.count >= 2 {
+                if oldWord != newWord, oldWord.count >= 4, newWord.count >= 4 {
                     data.replacements[oldWord.lowercased()] = newWord
                     addTermIfNeeded(newWord)
                     changed = true

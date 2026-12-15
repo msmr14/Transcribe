@@ -1,13 +1,15 @@
 # Transcribe
 
-Minimalist native macOS speech-to-text app powered by Apple Silicon GPU (`mlx-audio` + NVIDIA Parakeet TDT 0.6B v3). Runs 100% locally offline.
+Minimalist native macOS 27.2 (Liquid Glass) speech-to-text app powered by Apple Silicon GPU (`mlx-audio` + NVIDIA Parakeet TDT 0.6B v3). Runs 100% locally offline.
 
 ## Features
 
-- **Native macOS 27 (Tahoe) UI** — lightweight SwiftUI + AppKit binary (~430 KB), lives quietly in the Menu Bar (`MenuBarExtra`) with adaptive Light/Dark Dock icon.
-- **Fast Local ASR** — runs `mlx-community/parakeet-tdt-0.6b-v3` in `bfloat16` via a lazy-loaded persistent MLX worker with 256 MB GPU cache cap, 60-second idle auto-unload, and macOS `Memory Pressure` eviction (friendly to 8 GB Unified Memory Macs).
+- **Native macOS 27.2 (Liquid Glass) UI** — lightweight SwiftUI + AppKit binary with `.buttonStyle(.glass)` / `.glassProminent`, `GlassEffectContainer`, unified toolbar with visibility priorities, native `.inspector` sidebar, `.toolbarTitleMenu`, `.navigationDocument`, `.findNavigator` (`⌘F`), and native Settings (`⌘,`).
+- **Fast Local ASR** — runs `mlx-community/parakeet-tdt-0.6b-v3` in `bfloat16` via a lazy-loaded persistent MLX worker with 256 MB GPU cache cap, 60-second idle auto-unload, automatic recovery after idle timeout, and macOS `Memory Pressure` eviction (friendly to 8 GB Unified Memory Macs).
+- **Batch Processing & Smart Filtering** — drop multiple audio/video files at once (including directly from Apple Voice Memos); unsupported files and directories (such as `.waveform` sidecars) are automatically skipped. View combined batch output or switch between individual files from the window title menu.
+- **Persistent Transcription History** — native macOS inspector (`History`) with search, format badges, relative timestamps, swipe actions, context menu, and quick access to recent transcripts from the Menu Bar (`MenuBarExtra`). Stored locally in `~/Library/Application Support/TranscribeApp/history.json`.
 - **Audio Preprocessing** — automatic `ffmpeg` speech cleanup (`highpass`, `lowpass`, dynamic normalization, optional pause trimming for `TXT`) while preserving exact timestamps for `SRT`.
-- **Voice Recording & Drop Anything** — drag-and-drop audio/video files (including directly from Apple Voice Memos), paste files from clipboard (`⇧⌘V`), Finder Services right-click action, URL scheme (`transcribe://open?path=...`), or record directly from the microphone (`⌘R`).
+- **Voice Recording & Drop Anything** — drag-and-drop audio/video files, paste files from clipboard (`⇧⌘V`), Finder Services right-click action, URL scheme (`transcribe://open?path=...`), or record directly from the microphone (`⌘R`).
 - **Global Summon** — bring the window to front from any app via `⌘+T+R` or `⌥⇧T`.
 - **Hardware Trackpad Haptics** — restrained Force Touch Taptic Engine feedback on drop, recording, completion, copy, and save.
 - **Self-Learning Vocabulary** — local spellcheck (`NSSpellChecker`), named-entity capitalization (`NaturalLanguage`), and automatic learning from user edits (`~/Library/Application Support/TranscribeApp/vocabulary.json`).
@@ -15,7 +17,7 @@ Minimalist native macOS speech-to-text app powered by Apple Silicon GPU (`mlx-au
 
 ## Requirements
 
-- macOS 15+ on Apple Silicon (built with macOS 26/27 SDK for native Liquid Glass styling)
+- macOS 27.2+ on Apple Silicon
 - Xcode Command Line Tools (`xcode-select --install`)
 - Homebrew `ffmpeg` and `pipx`
 - `mlx-audio` (`pipx install mlx-audio`)
@@ -45,9 +47,11 @@ open /Applications/Transcribe.app
 | Open file | `⌘O` |
 | Record from microphone | `⌘R` |
 | Paste file from clipboard | `⇧⌘V` |
+| Find in transcript | `⌘F` |
 | Copy transcription | `⇧⌘C` |
 | Save result (`TXT` / `SRT`) | `⌘S` |
 | Reveal source file in Finder | `⇧⌘R` |
+| Settings | `⌘,` |
 | Text zoom | `⌘+` / `⌘-` / `⌘0` |
 | Cancel transcription | `Esc` or `⌘.` |
 
