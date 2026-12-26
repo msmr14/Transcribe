@@ -222,6 +222,7 @@ final class NativeSpeechService: ObservableObject {
         let reader = Task<(String, [(CMTimeRange, String)]), Error> {
             var finalParts: [String] = []
             var srtCues: [(CMTimeRange, String)] = []
+            var lastEmit = CFAbsoluteTimeGetCurrent()
             for try await result in transcriber.results {
                 try Task.checkCancellation()
                 let piece = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -229,10 +230,18 @@ final class NativeSpeechService: ObservableObject {
                 if result.isFinal {
                     finalParts.append(piece)
                     srtCues.append((result.range, piece))
-                    onPartial(finalParts.joined(separator: " "))
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastEmit >= 0.1 {
+                        lastEmit = now
+                        onPartial(finalParts.joined(separator: " "))
+                    }
                 } else {
-                    let preview = (finalParts + [piece]).joined(separator: " ")
-                    onPartial(preview)
+                    // Throttle volatile UI updates to ~10 Hz so fast recognition never saturates @MainActor
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastEmit >= 0.1 {
+                        lastEmit = now
+                        onPartial((finalParts + [piece]).joined(separator: " "))
+                    }
                 }
             }
             return (finalParts.joined(separator: " "), srtCues)

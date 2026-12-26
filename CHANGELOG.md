@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0 — 2026-12-26
+
+### Performance
+- **2.08× faster Parakeet TDT (MLX) on 8 GB Macs**: tuned `chunk_duration` from `30s` to `60s` and `overlap_duration` from default `15s` to `5s` (measured on 101.5 s Russian audio: **21.09 s → 10.12 s**, `10.0×` realtime, identical character quality).
+- **Zero extra disk I/O for TXT output**: `stt_worker.py` calls `model.generate(...)` directly in memory instead of writing/re-reading temp transcript files.
+- **3-minute warm worker retention** (`IDLE_TIMEOUT_SECONDS = 180.0`): eliminates repeated 1.9 s cold reloads during active work while `MemoryPressure` still evicts immediately on low RAM.
+- **Pre-compiled regexes** in `stt_worker.py` and cached `NSRegularExpression` in `VocabularyStore` (`ReplacementRegexCache`, `wordRegex`).
+- **Throttled live preview updates** in `NativeSpeechService` (~10 Hz) so 50× realtime `SpeechAnalyzer` runs never saturate `@MainActor`.
+- **120 ms debounced search** in `HistoryView` for instant typing across 200 long transcripts.
+
 ## 2.0.0 — 2026-12-26
 
 ### Added

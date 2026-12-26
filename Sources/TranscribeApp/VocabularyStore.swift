@@ -333,10 +333,35 @@ final class VocabularyStore: ObservableObject {
         }
     }
 
+    nonisolated private static let wordRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "[\\p{L}\\p{N}]+(?:[-'’][\\p{L}\\p{N}]+)*")
+    }()
+
+    private final class ReplacementRegexCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var keySignature: [String] = []
+        private var regex: NSRegularExpression?
+
+        func regex(for sortedKeys: [String]) -> NSRegularExpression? {
+            lock.lock()
+            defer { lock.unlock() }
+            if sortedKeys == keySignature, let regex {
+                return regex
+            }
+            let alternation = sortedKeys.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+            let pattern = "(?<![\\p{L}\\p{N}])(?:\(alternation))(?![\\p{L}\\p{N}])"
+            let compiled = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+            keySignature = sortedKeys
+            regex = compiled
+            return compiled
+        }
+    }
+
+    nonisolated private static let replacementCache = ReplacementRegexCache()
+
     nonisolated private static func tokenizeWords(_ text: String) -> [String] {
         var tokens: [String] = []
-        let pattern = "[\\p{L}\\p{N}]+(?:[-'’][\\p{L}\\p{N}]+)*"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard let regex = wordRegex else {
             return text.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
         }
         let nsText = text as NSString
@@ -357,9 +382,7 @@ final class VocabularyStore: ObservableObject {
         guard !lookup.isEmpty else { return text }
 
         let sortedKeys = lookup.keys.sorted { $0.count > $1.count }
-        let alternation = sortedKeys.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
-        let pattern = "(?<![\\p{L}\\p{N}])(?:\(alternation))(?![\\p{L}\\p{N}])"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = replacementCache.regex(for: sortedKeys) else {
             return text
         }
 

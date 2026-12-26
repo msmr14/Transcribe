@@ -3,9 +3,29 @@ import AppKit
 
 @MainActor
 private final class HistoryViewModel: ObservableObject {
-    @Published var searchText: String = ""
+    @Published var searchText: String = "" {
+        didSet {
+            debounceSearch()
+        }
+    }
+    @Published var committedSearchText: String = ""
     @Published var selection: Set<UUID> = []
     @Published var showClearConfirmation = false
+    private var debounceTask: Task<Void, Never>?
+
+    private func debounceSearch() {
+        debounceTask?.cancel()
+        let current = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if current.isEmpty {
+            committedSearchText = ""
+            return
+        }
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            self?.committedSearchText = current
+        }
+    }
 }
 
 struct HistoryView: View {
@@ -20,7 +40,7 @@ struct HistoryView: View {
     @StateObject private var viewModel = HistoryViewModel()
 
     private var filteredItems: [TranscriptionHistoryItem] {
-        let query = viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = viewModel.committedSearchText
         guard !query.isEmpty else { return history.items }
         return history.items.filter { item in
             item.fileName.localizedCaseInsensitiveContains(query)

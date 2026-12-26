@@ -16,9 +16,19 @@ os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
 
 PARAKEET_MODEL_ID = "mlx-community/parakeet-tdt-0.6b-v3"
-IDLE_TIMEOUT_SECONDS = 60.0
+IDLE_TIMEOUT_SECONDS = 180.0  # Keep worker warm for 3 min; MemoryPressure evicts early on low RAM
 MLX_CACHE_LIMIT_BYTES = 256 * 1024 * 1024  # 256 MB cap for 8GB Unified Memory Macs
 SAMPLE_RATE = 16000
+CHUNK_DURATION_SECONDS = 60.0
+OVERLAP_DURATION_SECONDS = 5.0
+
+_CYR_RE = re.compile(r"[А-Яа-яЁё]")
+_LAT_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]")
+_WS_RE = re.compile(r"\s{2,}")
+_SENT_SPLIT_RE = re.compile(
+    r"(?<!\bг)(?<!\bруб)(?<!\bмлн)(?<!\bтыс)(?<!\bт\.д)(?<!\bт\.п)(?<!\bт\.е)(?<!\bMr)(?<!\bMrs)(?<!\bDr)(?<!\be\.g)(?<!\bi\.e)(?<=[.!?…])\s+"
+)
+_DRIFT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 
 _active_tmp_files = set()
 _active_child = None
@@ -147,16 +157,16 @@ def filter_language_drift(text: str, language: str) -> str:
     if not text or language == "en":
         return text
 
-    total_cyr = len(re.findall(r"[А-Яа-яЁё]", text))
-    total_lat = len(re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]", text))
+    total_cyr = len(_CYR_RE.findall(text))
+    total_lat = len(_LAT_RE.findall(text))
     if language == "auto" and total_cyr / max(1, total_cyr + total_lat) < 0.75:
         return text
 
-    sentences = re.split(r"(?<=[.!?…])\s+", text.strip())
+    sentences = _DRIFT_SPLIT_RE.split(text.strip())
     kept = []
     for sent in sentences:
-        cyr = len(re.findall(r"[А-Яа-яЁё]", sent))
-        lat = len(re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]", sent))
+        cyr = len(_CYR_RE.findall(sent))
+        lat = len(_LAT_RE.findall(sent))
         words = sent.split()
         # Conservative filter: only drop long sentences drifting almost entirely to Latin
         if len(words) >= 5 and lat > 0 and cyr / max(1, cyr + lat) < 0.25:
@@ -166,14 +176,10 @@ def filter_language_drift(text: str, language: str) -> str:
 
 
 def format_paragraphs(text: str, sentences_per_para: int = 5) -> str:
-    text = re.sub(r"\s{2,}", " ", text).strip()
+    text = _WS_RE.sub(" ", text).strip()
     if not text:
         return text
-    # Avoid breaking on common RU/EN abbreviations (г., руб., т.д., Mr., Dr., e.g., i.e.)
-    sentences = re.split(
-        r"(?<!\bг)(?<!\bруб)(?<!\bмлн)(?<!\bтыс)(?<!\bт\.д)(?<!\bт\.п)(?<!\bт\.е)(?<!\bMr)(?<!\bMrs)(?<!\bDr)(?<!\be\.g)(?<!\bi\.e)(?<=[.!?…])\s+",
-        text,
-    )
+    sentences = _SENT_SPLIT_RE.split(text)
     if len(sentences) <= sentences_per_para + 1:
         return text
     paragraphs = []
@@ -270,19 +276,30 @@ def main():
 
             gc.disable()
             try:
-                generate_transcription(
-                    model=model,
-                    audio=tmp_wav,
-                    output_path=output_path,
-                    format=fmt,
-                    verbose=False,
-                    chunk_duration=30.0,
-                )
-                expected_file = f"{output_path}.{fmt}"
-                if not os.path.exists(expected_file):
-                    raise FileNotFoundError(f"Output file not found: {expected_file}")
-                with open(expected_file, "r", encoding="utf-8") as f:
-                    full_text = f.read().strip()
+                if fmt == "txt":
+                    # Avoid extra disk write/read for TXT output
+                    result = model.generate(
+                        tmp_wav,
+                        verbose=False,
+                        chunk_duration=CHUNK_DURATION_SECONDS,
+                        overlap_duration=OVERLAP_DURATION_SECONDS,
+                    )
+                    full_text = (result.text if hasattr(result, "text") else str(result)).strip()
+                else:
+                    generate_transcription(
+                        model=model,
+                        audio=tmp_wav,
+                        output_path=output_path,
+                        format=fmt,
+                        verbose=False,
+                        chunk_duration=CHUNK_DURATION_SECONDS,
+                        overlap_duration=OVERLAP_DURATION_SECONDS,
+                    )
+                    expected_file = f"{output_path}.{fmt}"
+                    if not os.path.exists(expected_file):
+                        raise FileNotFoundError(f"Output file not found: {expected_file}")
+                    with open(expected_file, "r", encoding="utf-8") as f:
+                        full_text = f.read().strip()
 
                 if fmt == "txt" and full_text:
                     full_text = filter_language_drift(full_text, language)
