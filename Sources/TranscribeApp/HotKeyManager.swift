@@ -1,57 +1,71 @@
 import AppKit
 import Carbon.HIToolbox
+import os
 
+private let hotkeyLogger = Logger(subsystem: "com.local.TranscribeApp", category: "HotKey")
+
+/// System-wide Option+Shift+T hotkey using Carbon (requires no Accessibility or Input Monitoring permissions).
 @MainActor
 final class GlobalHotKeyManager {
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
+    private final class CarbonStorage {
+        var hotKeyRef: EventHotKeyRef?
+        var eventHandlerRef: EventHandlerRef?
+        var onTrigger: (() -> Void)?
 
-    private var lastCmdTTime: Date?
-    private var lastCmdRTime: Date?
-    private let onTrigger: () -> Void
+        func unregister() {
+            if let hotKeyRef {
+                UnregisterEventHotKey(hotKeyRef)
+                self.hotKeyRef = nil
+            }
+            if let eventHandlerRef {
+                RemoveEventHandler(eventHandlerRef)
+                self.eventHandlerRef = nil
+            }
+            onTrigger = nil
+        }
 
-    private static weak var activeInstance: GlobalHotKeyManager?
+        deinit {
+            unregister()
+        }
+    }
+
+    private let storage = CarbonStorage()
+
+    var isRegistered: Bool {
+        storage.hotKeyRef != nil
+    }
 
     init(onTrigger: @escaping () -> Void) {
-        self.onTrigger = onTrigger
-        GlobalHotKeyManager.activeInstance = self
-        registerCarbonFallbackHotKey()
-        registerCmdTRChordMonitor()
+        storage.onTrigger = onTrigger
+        registerHotKey()
     }
 
-    deinit {
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
-        if let eventHandlerRef { RemoveEventHandler(eventHandlerRef) }
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
-        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-    }
-
-    /// System-wide Option+Shift+T hotkey via Carbon (works everywhere without Accessibility prompts)
-    private func registerCarbonFallbackHotKey() {
+    private func registerHotKey() {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
+        let userData = Unmanaged.passUnretained(storage).toOpaque()
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, _ -> OSStatus in
+            { _, _, userData -> OSStatus in
+                guard let userData else { return noErr }
+                let storage = Unmanaged<CarbonStorage>.fromOpaque(userData).takeUnretainedValue()
                 Task { @MainActor in
-                    GlobalHotKeyManager.activeInstance?.onTrigger()
+                    storage.onTrigger?()
                 }
                 return noErr
             },
             1,
             &eventType,
-            nil,
-            &eventHandlerRef
+            userData,
+            &storage.eventHandlerRef
         )
         guard status == noErr else { return }
 
         let hotKeyID = EventHotKeyID(signature: OSType(0x54524E53), id: 1) // 'TRNS'
-        // kVK_ANSI_T = 17, modifiers = optionKey | shiftKey
-        RegisterEventHotKey(
+        var hotKeyRef: EventHotKeyRef?
+        let regStatus = RegisterEventHotKey(
             UInt32(kVK_ANSI_T),
             UInt32(optionKey | shiftKey),
             hotKeyID,
@@ -59,51 +73,10 @@ final class GlobalHotKeyManager {
             0,
             &hotKeyRef
         )
-    }
-
-    /// Global & local chord detector for Cmd + T + R (pressed together or within 400ms)
-    private func registerCmdTRChordMonitor() {
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            Task { @MainActor in
-                self?.handleKeyEvent(event)
-            }
+        if regStatus == noErr {
+            storage.hotKeyRef = hotKeyRef
+        } else {
+            hotkeyLogger.error("RegisterEventHotKey failed status=\(regStatus)")
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if let self, self.handleKeyEvent(event) {
-                return nil
-            }
-            return event
-        }
-    }
-
-    @discardableResult
-    private func handleKeyEvent(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.contains(.command), !flags.contains(.control) else {
-            return false
-        }
-
-        let now = Date()
-        let window: TimeInterval = 0.45
-
-        // Key codes: T = 17, R = 15 (layout-independent: works in both RU and EN keyboard layouts!)
-        if event.keyCode == UInt16(kVK_ANSI_T) {
-            lastCmdTTime = now
-            if let rTime = lastCmdRTime, now.timeIntervalSince(rTime) <= window {
-                lastCmdTTime = nil
-                lastCmdRTime = nil
-                onTrigger()
-                return true
-            }
-        } else if event.keyCode == UInt16(kVK_ANSI_R) {
-            lastCmdRTime = now
-            if let tTime = lastCmdTTime, now.timeIntervalSince(tTime) <= window {
-                lastCmdTTime = nil
-                lastCmdRTime = nil
-                onTrigger()
-                return true
-            }
-        }
-        return false
     }
 }

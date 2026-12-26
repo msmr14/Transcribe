@@ -1,7 +1,8 @@
 .build/
-.swiftpm/
-Transcribe.app/
 .DS_Store
+Transcribe.app/
+dist/
+*.dmg
+*.sha256
 __pycache__/
 *.pyc
-*.pyo

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint plists and localization strings
+        run: |
+          plutil -lint Resources/Info.plist
+          plutil -lint Resources/PrivacyInfo.xcprivacy
+          plutil -lint Resources/Transcribe.entitlements
+          plutil -lint Resources/en.lproj/InfoPlist.strings
+          plutil -lint Resources/ru.lproj/InfoPlist.strings
+          plutil -lint Resources/en.lproj/Localizable.strings
+          plutil -lint Resources/ru.lproj/Localizable.strings
+
+      - name: Run Python worker tests
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Run Swift core logic tests
+        run: ./tests/run_swift_tests.sh
+
+      - name: Build app bundle and DMG
+        run: |
+          ./build.sh
+          codesign --verify --deep --strict Transcribe.app
+          ./scripts/package_dmg.sh

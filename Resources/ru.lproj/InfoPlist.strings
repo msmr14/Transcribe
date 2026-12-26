@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "Transcribe использует микрофон для локальной записи и расшифровки речи на устройстве.";
+"CFBundleDisplayName" = "Transcribe";

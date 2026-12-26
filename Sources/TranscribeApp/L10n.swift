@@ -56,20 +56,101 @@ struct L10n {
     var stopRecording: String { isRu ? "Готово" : "Done" }
     var recordingNow: String { isRu ? "Идёт запись…" : "Recording…" }
     var showWindow: String { isRu ? "Открыть Transcribe" : "Show Transcribe" }
+    var settingsMenu: String { isRu ? "Настройки…" : "Settings…" }
     var quitApp: String { isRu ? "Завершить Transcribe" : "Quit Transcribe" }
     var openVocabulary: String { isRu ? "Открыть словарь…" : "Show Vocabulary…" }
     var resetVocabulary: String { isRu ? "Сбросить словарь" : "Reset Vocabulary" }
+    var resetVocabularyConfirmTitle: String { isRu ? "Сбросить словарь?" : "Reset vocabulary?" }
+    var resetVocabularyConfirmMessage: String { isRu ? "Все выученные термины и замены будут удалены без возможности восстановления." : "All learned terms and replacements will be permanently deleted." }
     var vocabularyLabel: String { isRu ? "Словарь" : "Vocabulary" }
     var selfLearningSection: String { isRu ? "Самообучение" : "Self-Learning" }
     var generalSection: String { isRu ? "Основные" : "General" }
+    var environmentSection: String { isRu ? "Среда выполнения" : "Runtime Environment" }
+    var copyDiagnostics: String { isRu ? "Скопировать диагностику" : "Copy Diagnostics" }
+    var saveDiagnostics: String { isRu ? "Сохранить отчёт…" : "Save Diagnostics…" }
+    var downloadModel: String { isRu ? "Скачать модель (~2.5 ГБ)" : "Download Model (~2.5 GB)" }
+    var recheckEnv: String { isRu ? "Проверить заново" : "Recheck" }
+    var copyInstallCommand: String { isRu ? "Скопировать команду установки" : "Copy Setup Command" }
+    var setupMissingDeps: String { isRu ? "Не найдены Python / mlx-audio" : "Python / mlx-audio missing" }
+    var setupMissingModel: String { isRu ? "Модель не загружена (~2.5 ГБ)" : "Model not downloaded (~2.5 GB)" }
+    var lowMemoryWarning: String { isRu ? "Рекомендуется минимум 8 ГБ объединённой памяти." : "At least 8 GB of unified memory is recommended." }
+    var nonArmWarning: String { isRu ? "Для работы MLX требуется Mac с Apple Silicon." : "Apple Silicon Mac is required for local MLX inference." }
+    var engineLabel: String { isRu ? "Движок" : "Engine" }
+    var useAppleSpeechButton: String { isRu ? "Включить Apple Speech" : "Use Apple Speech" }
+    var appleSpeechNote: String { isRu ? "Использует системные офлайн-модели macOS 27 (RU/EN, без Python и ffmpeg)." : "Uses built-in macOS 27 on-device speech models (RU/EN, no Python or ffmpeg)." }
+    var aiOnDeviceNote: String { isRu ? "Работает 100% на устройстве через Apple Intelligence — без API-ключа, Keychain и интернета." : "Runs 100% on-device via Apple Intelligence — no API key, Keychain, or internet." }
+    var versionLabel: String { isRu ? "Версия" : "Version" }
+    var micLevelLabel: String { isRu ? "Уровень микрофона" : "Microphone level" }
+    var globalHotkeyLabel: String { isRu ? "Глобальный вызов" : "Global Hotkey" }
+    var openSystemSettings: String { isRu ? "Открыть настройки…" : "Open System Settings…" }
     var findInText: String { isRu ? "Найти в тексте…" : "Find in Text…" }
-    var moreActions: String { isRu ? "Действия" : "More" }
     var cancelTranscription: String { isRu ? "Отменить транскрибацию" : "Cancel Transcription" }
-    var autoDetect: String { isRu ? "Автоопределение" : "Auto-detect" }
+    var voiceRecordingTitle: String { isRu ? "Голосовая запись" : "Voice Recording" }
+    var checkForUpdates: String { isRu ? "Проверить обновления…" : "Check for Updates…" }
+    var downloadUpdate: String { isRu ? "Открыть релиз" : "Open Release" }
+
+    func vocabularyStats(terms: Int, replacements: Int, fixed: Int) -> String {
+        isRu
+            ? "Терминов: \(terms) · Замен: \(replacements) · Автоисправлений: \(fixed)"
+            : "Terms: \(terms) · Replacements: \(replacements) · Auto-fixed: \(fixed)"
+    }
+
+    // AI API
+    var aiSection: String { isRu ? "ИИ по API" : "AI API" }
+    var aiEnable: String { isRu ? "Включить ИИ-коррекцию текста" : "Enable AI text polishing" }
+    var aiAutoPolish: String { isRu ? "Автоматически после транскрибации (только TXT)" : "Automatically after transcription (TXT only)" }
+    var aiProvider: String { isRu ? "Провайдер" : "Provider" }
+    var aiBaseURL: String { isRu ? "Базовый URL" : "Base URL" }
+    var aiModel: String { isRu ? "Модель" : "Model" }
+    var aiReasoningEffort: String { isRu ? "Усилие рассуждения" : "Reasoning effort" }
+    var aiEffortDefault: String { isRu ? "По умолчанию" : "Default" }
+    var aiModelsFromList: String { isRu ? "Модель из списка" : "Model from list" }
+    var aiAPIKey: String { isRu ? "API-ключ" : "API Key" }
+    var aiAPIKeyOptional: String { isRu ? "API-ключ (необязательно)" : "API Key (optional)" }
+    var aiKeyStatus: String { isRu ? "Статус ключа" : "Key status" }
+    var aiSaveKey: String { isRu ? "Сохранить ключ" : "Save Key" }
+    var aiDeleteKey: String { isRu ? "Удалить ключ" : "Delete Key" }
+    var aiKeySaved: String { isRu ? "Ключ сохранён" : "Key saved" }
+    var aiKeyNotSaved: String { isRu ? "Ключ не сохранён" : "No key saved" }
+    var aiKeyInaccessible: String {
+        isRu
+            ? "Нет доступа к записи в Keychain (удалите старую запись в Связке ключей или сохраните заново)"
+            : "Keychain entry inaccessible (remove the stale entry in Keychain Access or save again)"
+    }
+    var aiTestConnection: String { isRu ? "Проверить соединение" : "Test Connection" }
+    var aiTesting: String { isRu ? "Проверка соединения" : "Testing connection" }
+    var aiPolishButton: String { isRu ? "ИИ-коррекция" : "AI Polish" }
+    var aiRestoreOriginal: String { isRu ? "Вернуть исходный текст" : "Restore Original" }
+    var aiResetCircuit: String { isRu ? "Сбросить блокировку" : "Reset Lock" }
+    var aiPrivacyNote: String {
+        isRu
+            ? "Если включено, распознанный текст (без аудио и файла) отправляется выбранному провайдеру по HTTPS. Ключ хранится только в Keychain и запрашивается только при явных действиях. При ошибке сети сохраняется локальный текст."
+            : "When enabled, recognized text (no audio or file) is sent to the selected provider over HTTPS. The key is stored only in Keychain and read only on explicit actions. On network failure the local text is kept."
+    }
+    var aiCircuitOpen: String { isRu ? "ИИ временно приостановлен после нескольких сбоев" : "AI temporarily paused after repeated failures" }
+
+    func aiProgress(current: Int, total: Int) -> String {
+        isRu ? "ИИ-коррекция: часть \(current) из \(total)" : "AI polishing: part \(current) of \(total)"
+    }
+
+    var aiSummaryWindowTitle: String { isRu ? "Итог" : "Summary" }
+    var aiShowSummary: String { isRu ? "Показать итог" : "Show Summary" }
+    var aiSummaryUnavailable: String {
+        isRu
+            ? "Не удалось составить итог: сохранён полный текст без него."
+            : "Could not produce the summary: the full text was kept without it."
+    }
+
+    func aiFallbackNotice(chunks: Int) -> String {
+        isRu
+            ? "ИИ недоступен для части текста (\(chunks)): сохранён локальный вариант."
+            : "AI unavailable for part of the text (\(chunks)): local text kept."
+    }
 
     // Idle
     var dropPrompt: String { isRu ? "Перетащите аудио или видео" : "Drop audio or video" }
     var chooseFile: String { isRu ? "Выбрать файл…" : "Choose File…" }
+    var unsupportedDropNotice: String { isRu ? "Формат файла не поддерживается." : "Unsupported file format." }
 
     // Processing
     var loadingModel: String { isRu ? "Загрузка модели в GPU…" : "Loading model to GPU…" }
@@ -84,10 +165,12 @@ struct L10n {
 
     // Result
     var noSpeechDetected: String { isRu ? "Текст не распознан" : "No speech detected" }
+    var readOnlyBatchHint: String { isRu ? "Объединённый просмотр — выберите отдельный файл в заголовке окна для редактирования." : "Combined view — select an individual file from the title menu to edit." }
     var saveHelp: String { isRu ? "Сохранить файл (⌘S)" : "Save file (⌘S)" }
     var shareHelp: String { isRu ? "Поделиться" : "Share" }
     var copy: String { isRu ? "Копировать" : "Copy" }
     var copied: String { isRu ? "Скопировано" : "Copied" }
+    var fileMissingNotice: String { isRu ? "Исходный файл перемещён или удалён." : "Source file was moved or deleted." }
 
     func allFiles(_ count: Int) -> String {
         isRu ? "Все файлы (\(count))" : "All Files (\(count))"
@@ -106,7 +189,19 @@ struct L10n {
 
     // Alerts & Errors
     var errorTitle: String { isRu ? "Ошибка транскрибации" : "Transcription Failed" }
+    var noticeTitle: String { isRu ? "Уведомление" : "Notice" }
     var ok: String { "OK" }
+    var urlConfirmTitle: String { isRu ? "Транскрибировать файл?" : "Transcribe file?" }
+    var urlConfirmAction: String { isRu ? "Транскрибировать" : "Transcribe" }
+
+    func urlConfirmMessage(path: String, sendsToAI: Bool) -> String {
+        if isRu {
+            let aiNote = sendsToAI ? "\n\nВнимание: включена автокоррекция ИИ — текст будет отправлен выбранному провайдеру." : ""
+            return "Внешняя ссылка запросила расшифровку файла:\n\(path)\(aiNote)"
+        }
+        let aiNote = sendsToAI ? "\n\nNote: AI auto-polish is enabled — the transcript will be sent to your configured provider." : ""
+        return "An external link requested transcription of:\n\(path)\(aiNote)"
+    }
 
     // History
     var historyTitle: String { isRu ? "История" : "History" }
@@ -114,12 +209,18 @@ struct L10n {
     var recentMenu: String { isRu ? "Недавние" : "Recent" }
     var historyEmpty: String { isRu ? "История пуста" : "No transcriptions yet" }
     var historySearchPlaceholder: String { isRu ? "Поиск по истории…" : "Search history…" }
-    var historyNoMatches: String { isRu ? "Ничего не найдено" : "No matches found" }
-    var clearHistory: String { isRu ? "Очистить" : "Clear" }
+    var clearHistory: String { isRu ? "Очистить историю" : "Clear History" }
     var clearHistoryConfirmTitle: String { isRu ? "Очистить всю историю?" : "Clear all history?" }
     var clearHistoryConfirmMessage: String { isRu ? "Все сохранённые транскрибации будут удалены без возможности восстановления." : "All saved transcriptions will be permanently deleted." }
     var deleteItem: String { isRu ? "Удалить" : "Delete" }
-    var openHistoryItem: String { isRu ? "Открыть" : "Open" }
     var done: String { isRu ? "Готово" : "Done" }
     var showHistoryFile: String { isRu ? "Показать файл истории…" : "Show History File…" }
+
+    func historyCount(_ count: Int) -> String {
+        isRu ? "Записей: \(count)" : "\(count) items"
+    }
+
+    func andMore(_ count: Int) -> String {
+        isRu ? "…и ещё \(count)" : "…and \(count) more"
+    }
 }

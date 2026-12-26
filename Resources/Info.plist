@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>ru</string>
+    <string>en</string>
     <key>CFBundleLocalizations</key>
     <array>
-        <string>ru</string>
         <string>en</string>
+        <string>ru</string>
     </array>
     <key>CFBundleExecutable</key>
     <string>TranscribeApp</string>
@@ -22,11 +22,11 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>3</string>
     <key>NSHumanReadableCopyright</key>
-    <string>Local MLX Speech Recognition</string>
+    <string>MIT License</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
@@ -34,7 +34,12 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Transcribe использует микрофон для локальной записи и мгновенной расшифровки речи.</string>
+    <string>Transcribe uses the microphone to record speech locally for on-device transcription.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -50,24 +55,52 @@
                 <string>mp3</string>
                 <string>wav</string>
                 <string>aiff</string>
+                <string>aif</string>
+                <string>aifc</string>
                 <string>ogg</string>
+                <string>oga</string>
                 <string>opus</string>
                 <string>flac</string>
+                <string>aac</string>
+                <string>wma</string>
+                <string>caf</string>
+                <string>amr</string>
+                <string>alac</string>
+                <string>mp2</string>
+                <string>mka</string>
                 <string>mp4</string>
                 <string>mov</string>
                 <string>mkv</string>
                 <string>webm</string>
+                <string>avi</string>
+                <string>m4v</string>
+                <string>ts</string>
+                <string>mts</string>
+                <string>m2ts</string>
+                <string>mpg</string>
+                <string>mpeg</string>
+                <string>3gp</string>
+                <string>3g2</string>
+                <string>flv</string>
+                <string>wmv</string>
+                <string>ogv</string>
             </array>
             <key>LSItemContentTypes</key>
             <array>
                 <string>public.audio</string>
+                <string>public.movie</string>
+                <string>public.audiovisual-content</string>
                 <string>public.mpeg-4-audio</string>
                 <string>public.mp3</string>
                 <string>com.microsoft.waveform-audio</string>
                 <string>public.aiff-audio</string>
-                <string>public.movie</string>
                 <string>public.mpeg-4</string>
                 <string>com.apple.quicktime-movie</string>
+                <string>org.xiph.flac</string>
+                <string>org.xiph.ogg</string>
+                <string>org.xiph.opus</string>
+                <string>org.matroska.mkv</string>
+                <string>org.webmproject.webm</string>
             </array>
         </dict>
     </array>
@@ -100,6 +133,7 @@
             <array>
                 <string>public.audio</string>
                 <string>public.movie</string>
+                <string>public.audiovisual-content</string>
             </array>
         </dict>
     </array>

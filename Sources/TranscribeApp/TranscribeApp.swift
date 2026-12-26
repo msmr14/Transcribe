@@ -11,7 +11,7 @@ extension Notification.Name {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     enum PendingTrigger {
-        case openFiles([URL])
+        case openFiles([URL], requiresConfirmation: Bool)
         case openPanel
         case voiceRecord
     }
@@ -22,8 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onRequestShowWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
         NSApp.servicesProvider = self
-        NSUpdateDynamicServices()
 
         hotKeyManager = GlobalHotKeyManager { [weak self] in
             HapticEngine.shared.summon()
@@ -42,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func showMainWindow() {
         NSApp.activate()
-        if let window = NSApp.windows.first(where: { $0.canBecomeKey && !($0 is NSPanel) }) {
+        if let window = Self.findMainWindow() {
             window.makeKeyAndOrderFront(nil)
         } else {
             onRequestShowWindow?()
@@ -51,8 +51,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     static func bringMainWindowToFront() {
         NSApp.activate()
-        if let window = NSApp.windows.first(where: { $0.canBecomeKey && !($0 is NSPanel) }) {
+        if let window = findMainWindow() {
             window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private static func findMainWindow() -> NSWindow? {
+        NSApp.windows.first { win in
+            guard win.canBecomeKey, !(win is NSPanel) else { return false }
+            let id = win.identifier?.rawValue ?? ""
+            if id.contains("ai-summary") || id.contains("com_apple_SwiftUI_Settings") {
+                return false
+            }
+            return id == "main" || id.hasPrefix("main-") || win.title == "Transcribe"
         }
     }
 
@@ -62,18 +73,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !urls.isEmpty else { return }
+        var requiresConfirmation = false
         let targetURLs: [URL] = urls.compactMap { url in
             if url.scheme == "transcribe",
                let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let path = components.queryItems?.first(where: { $0.name == "path" })?.value {
+                requiresConfirmation = true
                 return URL(fileURLWithPath: path)
             }
             return url
         }
         guard !targetURLs.isEmpty else { return }
-        pendingTrigger = .openFiles(targetURLs)
+        pendingTrigger = .openFiles(targetURLs, requiresConfirmation: requiresConfirmation)
         showMainWindow()
-        NotificationCenter.default.post(name: .openAudioFileURL, object: targetURLs)
+        NotificationCenter.default.post(
+            name: .openAudioFileURL,
+            object: targetURLs,
+            userInfo: ["requiresConfirmation": requiresConfirmation]
+        )
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
@@ -118,9 +135,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) {
         if let urls = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
-            pendingTrigger = .openFiles(urls)
+            pendingTrigger = .openFiles(urls, requiresConfirmation: false)
             showMainWindow()
             NotificationCenter.default.post(name: .openAudioFileURL, object: urls)
+        } else {
+            let savedUI = UserDefaults.standard.string(forKey: "uiLanguage") ?? UILanguage.system.rawValue
+            let isRu = (UILanguage(rawValue: savedUI) ?? .system).isRussian
+            error.pointee = (isRu ? "Не найдены аудио- или видеофайлы." : "No supported audio or video files found.") as NSString
         }
     }
 
@@ -140,10 +161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct TranscribeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @StateObject private var service = TranscriptionService()
+    @StateObject private var nativeSpeech = NativeSpeechService()
     @StateObject private var recorder = AudioRecorder()
     @StateObject private var vocabulary = VocabularyStore()
     @StateObject private var history = HistoryStore()
+    @StateObject private var ai = AIManager()
+    @StateObject private var modelManager = ModelManager()
     @StateObject private var vm = ContentViewModel()
     @ObservedObject private var haptics = HapticEngine.shared
 
@@ -153,15 +178,19 @@ struct TranscribeApp: App {
         Window("Transcribe", id: "main") {
             ContentView(
                 service: service,
+                nativeSpeech: nativeSpeech,
                 recorder: recorder,
                 vocabulary: vocabulary,
                 history: history,
+                ai: ai,
+                modelManager: modelManager,
                 vm: vm,
                 appDelegate: appDelegate
             )
             .frame(minWidth: 440, idealWidth: 540, minHeight: 320, idealHeight: 380)
         }
         .windowToolbarStyle(.unified)
+        .windowBackgroundDragBehavior(.enabled)
         .defaultSize(width: 540, height: 380)
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -171,7 +200,7 @@ struct TranscribeApp: App {
                     vm.presentOpenPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
-                .disabled(recorder.isRecording)
+                .disabled(recorder.isRecording || vm.isAIPolishing)
 
                 Button(l10n.recordVoice) {
                     openWindow(id: "main")
@@ -179,23 +208,23 @@ struct TranscribeApp: App {
                     NotificationCenter.default.post(name: .triggerVoiceRecord, object: nil)
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(vm.isProcessing)
+                .disabled(vm.isProcessing || vm.isAIPolishing)
 
                 Button(l10n.newFile) {
                     vm.commitEdits(to: vocabulary, history: history)
                     vm.reset()
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(!vm.hasResult)
+                .disabled(!vm.hasResult || vm.isAIPolishing)
+            }
 
-                Divider()
-
+            CommandGroup(replacing: .saveItem) {
                 Button(l10n.saveResult) {
                     vm.commitEdits(to: vocabulary, history: history)
                     vm.saveResultToFile()
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .disabled(!vm.hasResult || vm.isResultEmpty)
+                .disabled(!vm.hasResult || vm.isResultEmpty || vm.isAIPolishing)
 
                 Button(l10n.revealInFinder) {
                     vm.revealCurrentFileInFinder()
@@ -212,7 +241,7 @@ struct TranscribeApp: App {
                     vm.pasteFileFromClipboard()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
-                .disabled(recorder.isRecording)
+                .disabled(recorder.isRecording || vm.isAIPolishing)
 
                 Button(l10n.copyTranscription) {
                     vm.commitEdits(to: vocabulary, history: history)
@@ -220,14 +249,15 @@ struct TranscribeApp: App {
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .disabled(!vm.hasResult || vm.isResultEmpty)
+            }
 
+            CommandGroup(after: .textEditing) {
                 Divider()
-
                 Button(l10n.findInText) {
                     vm.isFindPresented = true
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(!vm.hasResult || vm.isResultEmpty)
+                .disabled(!vm.hasResult || vm.isResultEmpty || vm.isCombinedBatchView || vm.isAIPolishing)
             }
 
             CommandMenu(l10n.transcriptionMenu) {
@@ -240,15 +270,20 @@ struct TranscribeApp: App {
                 .keyboardShortcut("y", modifiers: .command)
                 .disabled(recorder.isRecording)
 
-                Button(l10n.showHistoryFile) {
-                    history.openInFinder()
+                Divider()
+
+                Picker(l10n.engineLabel, selection: $vm.engine) {
+                    ForEach(TranscriptionEngine.allCases) { eng in
+                        Text(eng.displayName(isRu: l10n.isRu)).tag(eng)
+                    }
                 }
+                .pickerStyle(.inline)
 
                 Divider()
 
                 Picker(l10n.languageLabel, selection: $vm.language) {
                     ForEach(TranscriptionLanguage.allCases) { lang in
-                        Text(lang == .auto ? l10n.autoDetect : lang.menuName).tag(lang)
+                        Text(lang.menuName(isRu: l10n.isRu)).tag(lang)
                     }
                 }
                 .pickerStyle(.inline)
@@ -264,70 +299,78 @@ struct TranscribeApp: App {
 
                 Divider()
 
-                Toggle(l10n.autoCopyLabel, isOn: $vm.autoCopyEnabled)
-
-                Toggle(l10n.hapticLabel, isOn: $haptics.isEnabled)
-
-                Toggle(l10n.selfLearningLabel, isOn: $vocabulary.isEnabled)
-
-                Button(l10n.openVocabulary) {
-                    vocabulary.openInFinder()
-                }
-
-                Button(l10n.resetVocabulary) {
-                    vocabulary.reset()
-                }
-                .disabled(vocabulary.termsCount == 0 && vocabulary.replacementsCount == 0)
-
-                Divider()
-
-                Picker(l10n.interfaceLanguageLabel, selection: $vm.uiLanguage) {
-                    ForEach(UILanguage.allCases) { lang in
-                        Text(lang.displayName(ru: l10n.isRu)).tag(lang)
+                if ai.config.isEnabled {
+                    Button(l10n.aiPolishButton, systemImage: "sparkles") {
+                        Task { await vm.polishCurrentResult(using: ai, vocabulary: vocabulary, history: history) }
                     }
-                }
-                .pickerStyle(.inline)
+                    .disabled(!vm.canPolishWithAI || !ai.isConfiguredForUI)
 
-                Divider()
+                    Divider()
+                }
 
                 Button(l10n.cancelTranscription) {
-                    vm.clearQueue()
-                    service.cancel()
-                    vm.reset()
+                    if recorder.isRecording {
+                        recorder.cancelRecording()
+                    } else if vm.isAIPolishing {
+                        ai.cancelPolish()
+                    } else {
+                        vm.clearQueue()
+                        service.cancel()
+                        nativeSpeech.cancel()
+                        vm.reset()
+                    }
                 }
                 .keyboardShortcut(".", modifiers: .command)
-                .disabled(!vm.isProcessing)
+                .disabled(!vm.isProcessing && !recorder.isRecording && !vm.isAIPolishing)
             }
 
-            CommandGroup(replacing: .toolbar) {
+            CommandGroup(after: .toolbar) {
+                Divider()
                 Button(l10n.zoomIn) {
                     vm.fontSize = min(28, vm.fontSize + 1)
                     HapticEngine.shared.stepDetent()
                 }
-                .keyboardShortcut("+", modifiers: .command)
+                .keyboardShortcut("=", modifiers: .command)
+                .disabled(!vm.hasResult || vm.isResultEmpty)
 
                 Button(l10n.zoomOut) {
                     vm.fontSize = max(10, vm.fontSize - 1)
                     HapticEngine.shared.stepDetent()
                 }
                 .keyboardShortcut("-", modifiers: .command)
+                .disabled(!vm.hasResult || vm.isResultEmpty)
 
                 Button(l10n.zoomReset) {
                     vm.fontSize = 13
                     HapticEngine.shared.stepDetent()
                 }
                 .keyboardShortcut("0", modifiers: .command)
+                .disabled(!vm.hasResult || vm.isResultEmpty)
             }
-            CommandGroup(replacing: .sidebar) { }
-            CommandGroup(replacing: .help) { }
+        }
+
+        Window(l10n.aiSummaryWindowTitle, id: "ai-summary") {
+            SummaryView(vm: vm)
+        }
+        .windowLevel(.floating)
+        .windowManagerRole(.associated)
+        .windowResizability(.contentMinSize)
+        .defaultWindowPlacement { content, context in
+            let size = content.sizeThatFits(.unspecified)
+            let visible = context.defaultDisplay.visibleRect
+            let origin = CGPoint(x: visible.maxX - size.width - 28, y: visible.minY + 48)
+            return WindowPlacement(origin, size: size)
         }
 
         Settings {
             SettingsView(
                 vm: vm,
+                service: service,
+                modelManager: modelManager,
                 vocabulary: vocabulary,
                 history: history,
-                haptics: haptics
+                haptics: haptics,
+                ai: ai
             )
         }
 
@@ -337,13 +380,13 @@ struct TranscribeApp: App {
                 AppDelegate.bringMainWindowToFront()
             }
 
-            Button(l10n.recordVoice) {
+            Button(recorder.isRecording ? l10n.stopRecording : l10n.recordVoice) {
                 appDelegate.setPendingTrigger(.voiceRecord)
                 openWindow(id: "main")
                 AppDelegate.bringMainWindowToFront()
                 NotificationCenter.default.post(name: .triggerVoiceRecord, object: nil)
             }
-            .disabled(vm.isProcessing)
+            .disabled(vm.isProcessing || vm.isAIPolishing)
 
             Button(l10n.openFile) {
                 appDelegate.setPendingTrigger(.openPanel)
@@ -351,7 +394,7 @@ struct TranscribeApp: App {
                 AppDelegate.bringMainWindowToFront()
                 NotificationCenter.default.post(name: .triggerOpenPanel, object: nil)
             }
-            .disabled(recorder.isRecording)
+            .disabled(recorder.isRecording || vm.isAIPolishing)
 
             Button(l10n.showHistory) {
                 openWindow(id: "main")
@@ -371,15 +414,17 @@ struct TranscribeApp: App {
                         } label: {
                             Text(item.fileName)
                         }
+                        .disabled(recorder.isRecording || vm.isAIPolishing)
                     }
                 }
+                .disabled(recorder.isRecording || vm.isAIPolishing)
             }
 
             Divider()
 
             Picker(l10n.languageLabel, selection: $vm.language) {
                 ForEach(TranscriptionLanguage.allCases) { lang in
-                    Text(lang == .auto ? l10n.autoDetect : lang.menuName).tag(lang)
+                    Text(lang.menuName(isRu: l10n.isRu)).tag(lang)
                 }
             }
 
@@ -390,6 +435,12 @@ struct TranscribeApp: App {
             }
 
             Divider()
+
+            Button(l10n.settingsMenu) {
+                NSApp.activate()
+                openSettings()
+            }
+            .keyboardShortcut(",", modifiers: .command)
 
             Button(l10n.quitApp) {
                 NSApp.terminate(nil)

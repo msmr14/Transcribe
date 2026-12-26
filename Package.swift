@@ -1,4 +1,5 @@
 // swift-tools-version: 6.0
+// Note: Release builds use ./build.sh (direct swiftc targeting macOS 27.2 Liquid Glass APIs).
 import PackageDescription
 
 let package = Package(

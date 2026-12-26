@@ -1,0 +1,9 @@
+"app.name" = "Transcribe";
+"menu.transcription" = "Транскрибация";
+"menu.history" = "История транскрибаций";
+"menu.settings" = "Настройки…";
+"action.open_file" = "Открыть файл…";
+"action.record_voice" = "Записать голос";
+"action.copy" = "Копировать";
+"action.save" = "Сохранить результат…";
+"action.cancel" = "Отмена";

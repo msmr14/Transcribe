@@ -1,6 +1,9 @@
 import Foundation
 import AppKit
 import NaturalLanguage
+import os
+
+private let vocabLogger = Logger(subsystem: "com.local.TranscribeApp", category: "Vocabulary")
 
 struct VocabularyData: Codable {
     var replacements: [String: String] = [:]
@@ -16,8 +19,13 @@ final class VocabularyStore: ObservableObject {
         }
     }
     @Published private(set) var data: VocabularyData
+    @Published var loadWarning: String?
 
     let fileURL: URL
+    private let ioQueue = DispatchQueue(label: "com.local.TranscribeApp.vocabIO", qos: .utility)
+    private static let maxTerms = 200
+    private static let maxReplacements = 500
+    private var lastLoadedModDate: Date?
 
     init() {
         if UserDefaults.standard.object(forKey: "selfLearningEnabled") == nil {
@@ -26,37 +34,50 @@ final class VocabularyStore: ObservableObject {
             self.isEnabled = UserDefaults.standard.bool(forKey: "selfLearningEnabled")
         }
 
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("TranscribeApp", isDirectory: true)
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("TranscribeApp", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("vocabulary.json")
 
-        if let raw = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(VocabularyData.self, from: raw) {
-            self.data = decoded
-        } else {
-            self.data = VocabularyData()
-        }
+        self.data = VocabularyData()
+        load()
     }
 
     var termsCount: Int { data.terms.count }
     var replacementsCount: Int { data.replacements.count }
+    var autoFixedCount: Int { data.autoFixedCount }
 
-    /// Applies learned replacements and lightweight macOS NSSpellChecker artifact cleanup
-    func processTranscription(_ text: String, language: TranscriptionLanguage) -> String {
+    /// Runs vocabulary replacements, spellcheck cleanup, and named-entity capitalization off the main thread.
+    func processTranscriptionAsync(_ text: String, language: TranscriptionLanguage) async -> String {
         guard isEnabled, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return text
         }
+        let snapshot = data
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Self.processText(text, language: language, vocabulary: snapshot)
+        }.value
+        if outcome.fixedCount > 0 {
+            data.autoFixedCount += outcome.fixedCount
+            saveAsync()
+        }
+        return outcome.text
+    }
 
+    nonisolated private static func processText(
+        _ text: String,
+        language: TranscriptionLanguage,
+        vocabulary: VocabularyData
+    ) -> (text: String, fixedCount: Int) {
         var result = text
 
-        // 1. Apply learned word/phrase replacements (case-preserving on first letter)
-        for (wrong, right) in data.replacements.sorted(by: { $0.key.count > $1.key.count }) {
-            guard !wrong.isEmpty, wrong != right else { continue }
-            result = replaceWholeWord(in: result, target: wrong, replacement: right)
+        // 1. Apply learned replacements in a single pass with Unicode word boundaries
+        if !vocabulary.replacements.isEmpty {
+            result = applyReplacements(vocabulary.replacements, to: result)
         }
 
-        // 2. Lightweight artifact detection via native macOS NSSpellChecker
+        // 2. Conservative artifact cleanup via macOS NSSpellChecker (only when language is explicit)
+        var fixedCount = 0
         let spellLang: String? = {
             switch language {
             case .ru: return "ru"
@@ -65,62 +86,74 @@ final class VocabularyStore: ObservableObject {
             }
         }()
 
-        let checker = NSSpellChecker.shared
-        let nsText = result as NSString
-        let maxScanLength = min(nsText.length, 20_000)
-        var corrections: [(NSRange, String)] = []
-        var offset = 0
+        if let spellLang {
+            let checker = NSSpellChecker.shared
+            let docTag = NSSpellChecker.uniqueSpellDocumentTag()
+            defer { checker.closeSpellDocument(withTag: docTag) }
 
-        while offset < maxScanLength {
-            let range = checker.checkSpelling(
-                of: result,
-                startingAt: offset,
-                language: spellLang,
-                wrap: false,
-                inSpellDocumentWithTag: 0,
-                wordCount: nil
-            )
-            if range.location == NSNotFound || range.length == 0 {
-                break
+            let nsText = result as NSString
+            let maxScanLength = min(nsText.length, 40_000)
+            var corrections: [(NSRange, String)] = []
+            var offset = 0
+            let knownTerms = Set(vocabulary.terms.map { $0.lowercased() })
+
+            while offset < maxScanLength {
+                let range = checker.checkSpelling(
+                    of: result,
+                    startingAt: offset,
+                    language: spellLang,
+                    wrap: false,
+                    inSpellDocumentWithTag: docTag,
+                    wordCount: nil
+                )
+                if range.location == NSNotFound || range.length == 0 {
+                    break
+                }
+                let word = nsText.substring(with: range)
+                offset = range.location + range.length
+
+                // Skip short tokens, ALL-CAPS, mixed camelCase (iPhone/macOS), digits, or known terms
+                if word.count < 5
+                    || word == word.uppercased()
+                    || hasInternalUppercase(word)
+                    || word.rangeOfCharacter(from: .decimalDigits) != nil
+                    || knownTerms.contains(word.lowercased()) {
+                    continue
+                }
+
+                let maxDist = word.count <= 6 ? 1 : 2
+                if let guesses = checker.guesses(forWordRange: range, in: result, language: spellLang, inSpellDocumentWithTag: docTag),
+                   let best = guesses.first,
+                   !best.contains(" "),
+                   levenshteinDistance(word.lowercased(), best.lowercased()) <= maxDist {
+                    let adjusted = matchCase(of: word, to: best)
+                    corrections.append((range, adjusted))
+                }
             }
-            let word = nsText.substring(with: range)
-            offset = range.location + range.length
 
-            // Skip short tokens, numbers, ALL-CAPS acronyms, mixed-script/digit tokens, or known user terms
-            if word.count < 4
-                || word == word.uppercased()
-                || word.rangeOfCharacter(from: .decimalDigits) != nil
-                || data.terms.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
-                continue
-            }
-
-            if let guesses = checker.guesses(forWordRange: range, in: result, language: spellLang, inSpellDocumentWithTag: 0),
-               let best = guesses.first,
-               !best.contains(" "),
-               levenshteinDistance(word.lowercased(), best.lowercased()) <= 2 {
-                let adjusted = matchCase(of: word, to: best)
-                corrections.append((range, adjusted))
+            if !corrections.isEmpty {
+                let mutable = NSMutableString(string: result)
+                for (range, replacement) in corrections.reversed() {
+                    mutable.replaceCharacters(in: range, with: replacement)
+                }
+                result = mutable as String
+                fixedCount = corrections.count
             }
         }
 
-        if !corrections.isEmpty {
-            let mutable = NSMutableString(string: result)
-            for (range, replacement) in corrections.reversed() {
-                mutable.replaceCharacters(in: range, with: replacement)
-            }
-            result = mutable as String
-            data.autoFixedCount += corrections.count
-            save()
-        }
-
-        // 3. Native Apple NaturalLanguage (NLTagger) proper-noun capitalization
+        // 3. Proper-noun capitalization via NaturalLanguage
         result = capitalizeNamedEntities(result)
 
-        return result
+        return (result, fixedCount)
     }
 
-    private func capitalizeNamedEntities(_ text: String) -> String {
-        guard text.count <= 20_000 else { return text }
+    nonisolated private static func hasInternalUppercase(_ word: String) -> Bool {
+        guard word.count > 1 else { return false }
+        return word.dropFirst().contains(where: { $0.isUppercase })
+    }
+
+    nonisolated private static func capitalizeNamedEntities(_ text: String) -> String {
+        guard text.count <= 40_000 else { return text }
         let tagger = NLTagger(tagSchemes: [.nameType])
         tagger.string = text
         let options: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
@@ -130,7 +163,7 @@ final class VocabularyStore: ObservableObject {
         tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType, options: options) { tag, tokenRange in
             if let tag, targetTags.contains(tag) {
                 let slice = String(text[tokenRange])
-                if let first = slice.first, first.isLowercase, slice.count >= 3 {
+                if let first = slice.first, first.isLowercase, slice.count >= 3, !hasInternalUppercase(slice) {
                     let capitalized = slice.split(separator: " ", omittingEmptySubsequences: false)
                         .map { part -> String in
                             guard let f = part.first, f.isLowercase, part.count >= 3 else { return String(part) }
@@ -153,52 +186,76 @@ final class VocabularyStore: ObservableObject {
         return output
     }
 
-    /// Automatically learns new replacements & domain terms from user edits
+    /// Learns conservatively from explicit user edits on TXT transcripts.
+    /// Only saves close spelling/casing fixes (edit distance <= 2) so semantic rewrites never poison future transcripts.
     func learn(original: String, edited: String) {
         guard isEnabled, original != edited else { return }
 
-        let origTokens = tokenizeWords(original)
-        let editTokens = tokenizeWords(edited)
+        let origTokens = Self.tokenizeWords(original)
+        let editTokens = Self.tokenizeWords(edited)
+        guard !origTokens.isEmpty, !editTokens.isEmpty else { return }
 
-        // Same-length alignment catches direct word corrections cleanly without false positives.
-        // Require length >= 4 so short pronouns/prepositions (e.g. "он"/"она") are never globally overwritten.
+        // Skip huge wholesale rewrites / pastes
+        let countDelta = abs(origTokens.count - editTokens.count)
+        guard countDelta <= max(5, origTokens.count / 10) else { return }
+
+        var changed = false
         if origTokens.count == editTokens.count {
-            var changed = false
             for (oldWord, newWord) in zip(origTokens, editTokens) {
-                if oldWord != newWord, oldWord.count >= 4, newWord.count >= 4 {
-                    data.replacements[oldWord.lowercased()] = newWord
+                guard oldWord != newWord, oldWord.count >= 4, newWord.count >= 4 else { continue }
+                let oldLower = oldWord.lowercased()
+                let newLower = newWord.lowercased()
+                let isCasingFix = (oldLower == newLower)
+                let dist = Self.levenshteinDistance(oldLower, newLower)
+                if isCasingFix || (dist <= 2 && abs(oldWord.count - newWord.count) <= 2) {
+                    data.replacements[oldLower] = newWord
                     addTermIfNeeded(newWord)
                     changed = true
                 }
             }
-            if changed {
-                save()
+        } else {
+            let diff = editTokens.difference(from: origTokens)
+            for change in diff {
+                if case .insert(_, let element, _) = change,
+                   element.count >= 4,
+                   element.first?.isUppercase == true {
+                    addTermIfNeeded(element)
+                    changed = true
+                }
             }
-            return
         }
 
-        // Fallback: use CollectionDifference to extract newly introduced terms
-        let diff = editTokens.difference(from: origTokens)
-        var changed = false
-        for change in diff {
-            if case .insert(_, let element, _) = change, element.count >= 3 {
-                addTermIfNeeded(element)
-                changed = true
+        if data.replacements.count > Self.maxReplacements {
+            let overflow = data.replacements.count - Self.maxReplacements
+            for key in data.replacements.keys.sorted().prefix(overflow) {
+                data.replacements.removeValue(forKey: key)
             }
         }
+
         if changed {
-            save()
+            saveAsync()
         }
     }
 
     func reset() {
         data = VocabularyData()
-        save()
+        saveAsync()
     }
 
     func openInFinder() {
-        save()
-        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        } else {
+            NSWorkspace.shared.open(fileURL.deletingLastPathComponent())
+        }
+    }
+
+    func flushSync() {
+        let snapshot = data
+        let url = fileURL
+        ioQueue.sync {
+            Self.writeSnapshot(snapshot, to: url)
+        }
     }
 
     private func addTermIfNeeded(_ term: String) {
@@ -206,30 +263,106 @@ final class VocabularyStore: ObservableObject {
         guard cleaned.count >= 3 else { return }
         if !data.terms.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) {
             data.terms.append(cleaned)
-            if data.terms.count > 200 {
-                data.terms.removeFirst(data.terms.count - 200)
+            if data.terms.count > Self.maxTerms {
+                data.terms.removeFirst(data.terms.count - Self.maxTerms)
             }
         }
     }
 
-    private func save() {
+    private func load() {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            data = VocabularyData()
+            return
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        lastLoadedModDate = attrs?[.modificationDate] as? Date
+        guard let raw = try? Data(contentsOf: fileURL) else {
+            vocabLogger.error("Failed to read vocabulary.json")
+            loadWarning = "Failed to read vocabulary.json"
+            data = VocabularyData()
+            return
+        }
+        do {
+            data = try JSONDecoder().decode(VocabularyData.self, from: raw)
+        } catch {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backupURL = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("vocabulary.corrupt-\(stamp).json")
+            try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+            vocabLogger.error("Corrupt vocabulary.json backed up: \(error.localizedDescription, privacy: .public)")
+            loadWarning = "vocabulary.json was corrupted and backed up to \(backupURL.lastPathComponent)"
+            data = VocabularyData()
+        }
+    }
+
+    private func reloadIfModifiedExternally() {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let modDate = attrs[.modificationDate] as? Date,
+              let last = lastLoadedModDate,
+              modDate > last,
+              let raw = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode(VocabularyData.self, from: raw) else {
+            return
+        }
+        data = decoded
+        lastLoadedModDate = modDate
+    }
+
+    private func saveAsync() {
+        let snapshot = data
+        let url = fileURL
+        ioQueue.async { [weak self] in
+            Self.writeSnapshot(snapshot, to: url)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let newDate = attrs?[.modificationDate] as? Date
+            Task { @MainActor [weak self] in
+                self?.lastLoadedModDate = newDate
+            }
+        }
+    }
+
+    nonisolated private static func writeSnapshot(_ snapshot: VocabularyData, to url: URL) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let encoded = try? encoder.encode(data) {
-            try? encoded.write(to: fileURL, options: .atomic)
+        do {
+            let encoded = try encoder.encode(snapshot)
+            try encoded.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            vocabLogger.error("Failed to save vocabulary.json: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    private func tokenizeWords(_ text: String) -> [String] {
-        text.components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
+    nonisolated private static func tokenizeWords(_ text: String) -> [String] {
+        var tokens: [String] = []
+        let pattern = "[\\p{L}\\p{N}]+(?:[-'’][\\p{L}\\p{N}]+)*"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return text.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        tokens.reserveCapacity(matches.count)
+        for m in matches {
+            tokens.append(nsText.substring(with: m.range))
+        }
+        return tokens
     }
 
-    private func replaceWholeWord(in text: String, target: String, replacement: String) -> String {
-        let escaped = NSRegularExpression.escapedPattern(for: target)
-        guard let regex = try? NSRegularExpression(pattern: "\\b\(escaped)\\b", options: [.caseInsensitive]) else {
+    nonisolated private static func applyReplacements(_ replacements: [String: String], to text: String) -> String {
+        let lookup = Dictionary(
+            uniqueKeysWithValues: replacements
+                .filter { !$0.key.isEmpty && $0.key != $0.value }
+                .map { ($0.key.lowercased(), $0.value) }
+        )
+        guard !lookup.isEmpty else { return text }
+
+        let sortedKeys = lookup.keys.sorted { $0.count > $1.count }
+        let alternation = sortedKeys.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pattern = "(?<![\\p{L}\\p{N}])(?:\(alternation))(?![\\p{L}\\p{N}])"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return text
         }
+
         let nsText = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
         guard !matches.isEmpty else { return text }
@@ -237,21 +370,26 @@ final class VocabularyStore: ObservableObject {
         let mutable = NSMutableString(string: text)
         for match in matches.reversed() {
             let found = nsText.substring(with: match.range)
-            let adjusted = matchCase(of: found, to: replacement)
-            mutable.replaceCharacters(in: match.range, with: adjusted)
+            if let replacement = lookup[found.lowercased()] {
+                let adjusted = matchCase(of: found, to: replacement)
+                mutable.replaceCharacters(in: match.range, with: adjusted)
+            }
         }
         return mutable as String
     }
 
-    private func matchCase(of source: String, to target: String) -> String {
+    nonisolated private static func matchCase(of source: String, to target: String) -> String {
         guard let first = source.first, let targetFirst = target.first else { return target }
-        if first.isUppercase && !targetFirst.isUppercase {
+        if source.count > 1 && source == source.uppercased() && source != source.lowercased() {
+            return target.uppercased()
+        }
+        if first.isUppercase && !targetFirst.isUppercase && !hasInternalUppercase(target) {
             return targetFirst.uppercased() + target.dropFirst()
         }
         return target
     }
 
-    private func levenshteinDistance(_ a: String, _ b: String) -> Int {
+    nonisolated private static func levenshteinDistance(_ a: String, _ b: String) -> Int {
         let aChars = Array(a)
         let bChars = Array(b)
         if aChars.isEmpty { return bChars.count }

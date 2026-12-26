@@ -4,6 +4,7 @@ import json
 import os
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,17 +20,68 @@ IDLE_TIMEOUT_SECONDS = 60.0
 MLX_CACHE_LIMIT_BYTES = 256 * 1024 * 1024  # 256 MB cap for 8GB Unified Memory Macs
 SAMPLE_RATE = 16000
 
+_active_tmp_files = set()
+_active_child = None
+
+
+def _cleanup_tmp_files():
+    global _active_child
+    if _active_child is not None:
+        try:
+            _active_child.terminate()
+            _active_child.wait(timeout=2)
+        except Exception:
+            try:
+                _active_child.kill()
+            except Exception:
+                pass
+        finally:
+            _active_child = None
+    for path in list(_active_tmp_files):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+        finally:
+            _active_tmp_files.discard(path)
+
+
+def _handle_terminate(signum, frame):
+    _cleanup_tmp_files()
+    sys.exit(0)
+
+
+def log_stderr(msg: str):
+    sys.stderr.write(f"[stt_worker] {msg}\n")
+    sys.stderr.flush()
+
+
+def compute_ffmpeg_timeout(audio_path: str) -> int:
+    """Scale preprocessing timeout with file size (180s min, 1800s max)."""
+    try:
+        size_mb = os.path.getsize(audio_path) / (1024 * 1024)
+        return int(min(1800, max(180, 120 + size_mb * 1.5)))
+    except OSError:
+        return 300
+
 
 def preprocess_audio_to_wav(audio_path, remove_silence=True):
     """Gentle speech-focused cleanup: removes rumble/hiss, reduces background noise
-    without over-amplifying distant student whispers (max gain 4x instead of 10x)."""
+    without over-amplifying distant speech (max gain 5x). Returns (path, should_delete, warning)."""
+    global _active_child
     fd, tmp_wav = tempfile.mkstemp(prefix="transcribe_prep_", suffix=".wav")
     os.close(fd)
+    _active_tmp_files.add(tmp_wav)
+
     af_chain = "highpass=f=80,lowpass=f=7600,dynaudnorm=f=200:g=15:p=0.85:m=5"
     if remove_silence:
         af_chain += ",silenceremove=stop_periods=-1:stop_duration=1.2:stop_threshold=-50dB"
+    timeout_s = compute_ffmpeg_timeout(audio_path)
+    warning = None
+
     try:
-        res = subprocess.run(
+        proc = subprocess.Popen(
             [
                 "ffmpeg",
                 "-y",
@@ -48,30 +100,56 @@ def preprocess_audio_to_wav(audio_path, remove_silence=True):
                 tmp_wav,
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=120,
+            stderr=subprocess.PIPE,
         )
-        if res.returncode == 0 and os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) > 4096:
-            return tmp_wav, True
-    except Exception:
-        pass
+        _active_child = proc
+        try:
+            _, stderr_bytes = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        finally:
+            if _active_child is proc:
+                _active_child = None
+
+        if proc.returncode == 0 and os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) > 44:
+            return tmp_wav, True, None
+        stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+        if stderr_text:
+            log_stderr(f"ffmpeg failed (rc={proc.returncode}): {stderr_text[:500]}")
+            warning = f"ffmpeg preprocessing skipped (rc={proc.returncode})"
+        else:
+            log_stderr(f"ffmpeg produced empty output (rc={proc.returncode})")
+            warning = "ffmpeg produced empty output; using original audio"
+    except FileNotFoundError:
+        log_stderr("ffmpeg not found in PATH; skipping preprocessing")
+        warning = "ffmpeg_missing"
+    except subprocess.TimeoutExpired:
+        log_stderr(f"ffmpeg timed out after {timeout_s}s; using original audio")
+        warning = f"ffmpeg timed out after {timeout_s}s"
+    except Exception as exc:
+        log_stderr(f"ffmpeg error: {exc}")
+        warning = f"ffmpeg error: {exc}"
 
     try:
-        os.remove(tmp_wav)
+        if os.path.exists(tmp_wav):
+            os.remove(tmp_wav)
     except OSError:
         pass
-    return audio_path, False
+    _active_tmp_files.discard(tmp_wav)
+    return audio_path, False, warning
 
 
 def filter_language_drift(text: str, language: str) -> str:
     """When RU is selected (or Auto detects predominantly Cyrillic speech), drops hallucinated
-    non-Cyrillic sentences (e.g. Polish/English drift on unintelligible background chatter)."""
+    multi-word non-Cyrillic sentences while keeping short quotes, names, and terms."""
     if not text or language == "en":
         return text
 
     total_cyr = len(re.findall(r"[А-Яа-яЁё]", text))
     total_lat = len(re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]", text))
-    if language == "auto" and total_cyr / max(1, total_cyr + total_lat) < 0.70:
+    if language == "auto" and total_cyr / max(1, total_cyr + total_lat) < 0.75:
         return text
 
     sentences = re.split(r"(?<=[.!?…])\s+", text.strip())
@@ -80,8 +158,8 @@ def filter_language_drift(text: str, language: str) -> str:
         cyr = len(re.findall(r"[А-Яа-яЁё]", sent))
         lat = len(re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿĀ-ž]", sent))
         words = sent.split()
-        # Drop multi-word sentences that drifted almost entirely into Latin/Polish
-        if len(words) >= 3 and lat > 0 and cyr / max(1, cyr + lat) < 0.35:
+        # Conservative filter: only drop long sentences drifting almost entirely to Latin
+        if len(words) >= 5 and lat > 0 and cyr / max(1, cyr + lat) < 0.25:
             continue
         kept.append(sent)
     return " ".join(kept).strip()
@@ -91,7 +169,11 @@ def format_paragraphs(text: str, sentences_per_para: int = 5) -> str:
     text = re.sub(r"\s{2,}", " ", text).strip()
     if not text:
         return text
-    sentences = re.split(r"(?<=[.!?…])\s+", text)
+    # Avoid breaking on common RU/EN abbreviations (г., руб., т.д., Mr., Dr., e.g., i.e.)
+    sentences = re.split(
+        r"(?<!\bг)(?<!\bруб)(?<!\bмлн)(?<!\bтыс)(?<!\bт\.д)(?<!\bт\.п)(?<!\bт\.е)(?<!\bMr)(?<!\bMrs)(?<!\bDr)(?<!\be\.g)(?<!\bi\.e)(?<=[.!?…])\s+",
+        text,
+    )
     if len(sentences) <= sentences_per_para + 1:
         return text
     paragraphs = []
@@ -106,6 +188,9 @@ def emit(obj):
 
 
 def main():
+    signal.signal(signal.SIGTERM, _handle_terminate)
+    signal.signal(signal.SIGINT, _handle_terminate)
+
     try:
         import mlx.core as mx
         from mlx_audio.stt import load as stt_load
@@ -116,38 +201,72 @@ def main():
         model = stt_load(PARAKEET_MODEL_ID)
         try:
             model.set_dtype(mx.bfloat16)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_stderr(f"Failed to set bfloat16 dtype: {exc}")
         mx.clear_cache()
         gc.collect()
         emit({"event": "ready"})
     except Exception as exc:
-        emit({"event": "error", "error": f"Model load failed: {exc}"})
+        msg = str(exc)
+        log_stderr(f"Model load failed: {traceback.format_exc()}")
+        emit({"event": "error", "error": f"model_load_failed: {msg}"})
         sys.exit(1)
 
+    # Use unbuffered fd reads with manual line buffering so select() never stalls
+    # on a second line already buffered inside TextIOWrapper.
+    stdin_fd = sys.stdin.fileno()
+    in_buffer = b""
+    eof = False
+
     while True:
-        ready, _, _ = select.select([sys.stdin], [], [], IDLE_TIMEOUT_SECONDS)
-        if not ready:
-            break
-        raw_line = sys.stdin.readline()
-        if not raw_line:
-            break
-        line = raw_line.strip()
+        if b"\n" not in in_buffer:
+            if eof:
+                break
+            ready, _, _ = select.select([stdin_fd], [], [], IDLE_TIMEOUT_SECONDS)
+            if not ready:
+                emit({"event": "bye"})
+                break
+            chunk = os.read(stdin_fd, 65536)
+            if not chunk:
+                eof = True
+                if not in_buffer.strip():
+                    break
+            else:
+                in_buffer += chunk
+                continue
+
+        if b"\n" in in_buffer:
+            raw_line, in_buffer = in_buffer.split(b"\n", 1)
+        else:
+            raw_line, in_buffer = in_buffer, b""
+
+        line = raw_line.decode("utf-8", errors="replace").strip()
         if not line:
             continue
 
         tmp_wav = None
         should_delete = False
+        req_id = None
         try:
             req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("Request must be a JSON object")
+            req_id = req.get("id")
             audio_path = req["audio"]
             output_path = req["output_path"]
             fmt = req.get("format", "txt")
             language = req.get("language", "auto")
 
-            tmp_wav, should_delete = preprocess_audio_to_wav(
+            if not os.path.exists(audio_path):
+                raise FileNotFoundError(f"Audio file not found: {audio_path}")
+            if os.path.getsize(audio_path) == 0:
+                raise ValueError("empty_media_file")
+
+            tmp_wav, should_delete, warning = preprocess_audio_to_wav(
                 audio_path, remove_silence=(fmt == "txt")
             )
+            if warning:
+                emit({"event": "warning", "id": req_id, "warning": warning})
 
             gc.disable()
             try:
@@ -172,15 +291,18 @@ def main():
                 gc.enable()
                 mx.clear_cache()
                 gc.collect()
-                if should_delete and tmp_wav and os.path.exists(tmp_wav):
+                if should_delete and tmp_wav:
                     try:
-                        os.remove(tmp_wav)
+                        if os.path.exists(tmp_wav):
+                            os.remove(tmp_wav)
                     except OSError:
                         pass
+                    _active_tmp_files.discard(tmp_wav)
 
-            emit({"event": "done", "text": full_text})
+            emit({"event": "done", "id": req_id, "text": full_text})
         except Exception as exc:
-            emit({"event": "error", "error": str(exc), "trace": traceback.format_exc()})
+            log_stderr(f"Request error (id={req_id}): {traceback.format_exc()}")
+            emit({"event": "error", "id": req_id, "error": str(exc)})
 
 
 if __name__ == "__main__":

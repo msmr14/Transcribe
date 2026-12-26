@@ -4,7 +4,7 @@ import AppKit
 @MainActor
 private final class HistoryViewModel: ObservableObject {
     @Published var searchText: String = ""
-    @Published var selection: UUID?
+    @Published var selection: Set<UUID> = []
     @Published var showClearConfirmation = false
 }
 
@@ -14,6 +14,8 @@ struct HistoryView: View {
     let l10n: L10n
     let onSelect: (TranscriptionHistoryItem) -> Void
     let onCopy: (TranscriptionHistoryItem) -> Void
+    let onDeleteActive: (Set<UUID>) -> Void
+    let onClearAll: () -> Void
 
     @StateObject private var viewModel = HistoryViewModel()
 
@@ -50,32 +52,28 @@ struct HistoryView: View {
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                     }
+                    .accessibilityElement(children: .combine)
                     .badge(item.format.displayName)
                     .tag(item.id)
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            deleteItem(item.id)
-                        } label: {
-                            Label(l10n.deleteItem, systemImage: "trash")
-                        }
-                    }
                 }
                 .listStyle(.inset(alternatesRowBackgrounds: true))
                 .scrollEdgeEffectStyle(.soft, for: .all)
                 .searchable(text: $viewModel.searchText, placement: .sidebar, prompt: l10n.historySearchPlaceholder)
                 .contextMenu(forSelectionType: UUID.self) { ids in
-                    if let id = ids.first, let item = history.items.first(where: { $0.id == id }) {
+                    if ids.count == 1, let id = ids.first, let item = history.items.first(where: { $0.id == id }) {
                         Button(l10n.copy) {
                             onCopy(item)
                         }
-                        if let url = item.sourceURL {
+                        if let url = item.sourceURL, FileManager.default.fileExists(atPath: url.path) {
                             Button(l10n.revealInFinder) {
                                 NSWorkspace.shared.activateFileViewerSelecting([url])
                             }
                         }
                         Divider()
+                    }
+                    if !ids.isEmpty {
                         Button(l10n.deleteItem, role: .destructive) {
-                            deleteItem(item.id)
+                            deleteItems(ids)
                         }
                     }
                 } primaryAction: { ids in
@@ -83,15 +81,16 @@ struct HistoryView: View {
                         onSelect(item)
                     }
                 }
-                .onChange(of: viewModel.selection) { _, newID in
-                    guard let newID,
+                .onChange(of: viewModel.selection) { _, newIDs in
+                    guard newIDs.count == 1,
+                          let newID = newIDs.first,
                           newID != activeItemID,
                           let item = history.items.first(where: { $0.id == newID }) else { return }
                     onSelect(item)
                 }
                 .onDeleteCommand {
-                    if let id = viewModel.selection {
-                        deleteItem(id)
+                    if !viewModel.selection.isEmpty {
+                        deleteItems(viewModel.selection)
                     }
                 }
                 .overlay {
@@ -101,6 +100,10 @@ struct HistoryView: View {
                 }
                 .safeAreaBar(edge: .bottom) {
                     HStack {
+                        Text(l10n.historyCount(history.items.count))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                         Spacer()
                         Button(role: .destructive) {
                             viewModel.showClearConfirmation = true
@@ -109,6 +112,7 @@ struct HistoryView: View {
                         }
                         .buttonStyle(.glass)
                         .controlSize(.small)
+                        .accessibilityLabel(l10n.clearHistory)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -116,28 +120,31 @@ struct HistoryView: View {
             }
         }
         .onAppear {
-            viewModel.selection = activeItemID
+            viewModel.selection = activeItemID.map { [$0] } ?? []
         }
         .onChange(of: activeItemID) { _, newID in
-            if viewModel.selection != newID {
-                viewModel.selection = newID
+            let expected: Set<UUID> = newID.map { [$0] } ?? []
+            if viewModel.selection.count <= 1 && viewModel.selection != expected {
+                viewModel.selection = expected
             }
         }
         .alert(l10n.clearHistoryConfirmTitle, isPresented: $viewModel.showClearConfirmation) {
             Button(l10n.cancel, role: .cancel) {}
             Button(l10n.clearHistory, role: .destructive) {
                 history.clearAll()
-                viewModel.selection = nil
+                viewModel.selection.removeAll()
+                onClearAll()
             }
         } message: {
             Text(l10n.clearHistoryConfirmMessage)
         }
     }
 
-    private func deleteItem(_ id: UUID) {
-        history.delete(id: id)
-        if viewModel.selection == id {
-            viewModel.selection = nil
+    private func deleteItems(_ ids: Set<UUID>) {
+        history.delete(ids: ids)
+        viewModel.selection.subtract(ids)
+        if let activeItemID, ids.contains(activeItemID) {
+            onDeleteActive(ids)
         }
     }
 }

@@ -1,5 +1,8 @@
 import Foundation
 import AppKit
+import os
+
+private let historyLogger = Logger(subsystem: "com.local.TranscribeApp", category: "History")
 
 struct TranscriptionHistoryItem: Identifiable, Codable, Equatable {
     let id: UUID
@@ -9,6 +12,12 @@ struct TranscriptionHistoryItem: Identifiable, Codable, Equatable {
     var format: TranscriptionFormat
     var language: TranscriptionLanguage
     var createdAt: Date
+    var aiSummary: String?
+    private(set) var previewText: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, fileName, sourcePath, text, format, language, createdAt, aiSummary, previewText
+    }
 
     init(
         id: UUID = UUID(),
@@ -17,7 +26,8 @@ struct TranscriptionHistoryItem: Identifiable, Codable, Equatable {
         text: String,
         format: TranscriptionFormat,
         language: TranscriptionLanguage,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        aiSummary: String? = nil
     ) {
         self.id = id
         self.fileName = fileName
@@ -26,33 +36,59 @@ struct TranscriptionHistoryItem: Identifiable, Codable, Equatable {
         self.format = format
         self.language = language
         self.createdAt = createdAt
+        self.aiSummary = aiSummary
+        self.previewText = Self.makePreview(from: text)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        fileName = try container.decode(String.self, forKey: .fileName)
+        sourcePath = try container.decodeIfPresent(String.self, forKey: .sourcePath)
+        text = try container.decode(String.self, forKey: .text)
+        format = try container.decode(TranscriptionFormat.self, forKey: .format)
+        language = try container.decode(TranscriptionLanguage.self, forKey: .language)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        aiSummary = try container.decodeIfPresent(String.self, forKey: .aiSummary)
+        previewText = try container.decodeIfPresent(String.self, forKey: .previewText)
+            ?? Self.makePreview(from: text)
+    }
+
+    mutating func updateText(_ newText: String) {
+        text = newText
+        previewText = Self.makePreview(from: newText)
+    }
+
+    static func makePreview(from text: String) -> String {
+        // Slice prefix before collapsing whitespace so huge transcripts stay cheap
+        let slice = text.prefix(400)
+        return slice
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .prefix(240)
+            .description
     }
 
     var sourceURL: URL? {
-        guard let sourcePath, FileManager.default.fileExists(atPath: sourcePath) else {
-            return nil
-        }
+        guard let sourcePath, !sourcePath.isEmpty else { return nil }
         return URL(fileURLWithPath: sourcePath)
-    }
-
-    var previewText: String {
-        text
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
 @MainActor
 final class HistoryStore: ObservableObject {
     @Published private(set) var items: [TranscriptionHistoryItem] = []
+    @Published var loadWarning: String?
 
     let fileURL: URL
     private let maxItems = 200
+    private let ioQueue = DispatchQueue(label: "com.local.TranscribeApp.historyIO", qos: .utility)
 
     init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("TranscribeApp", isDirectory: true)
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("TranscribeApp", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("history.json")
         load()
@@ -64,7 +100,8 @@ final class HistoryStore: ObservableObject {
         sourceURL: URL?,
         text: String,
         format: TranscriptionFormat,
-        language: TranscriptionLanguage
+        language: TranscriptionLanguage,
+        aiSummary: String? = nil
     ) -> TranscriptionHistoryItem {
         let item = TranscriptionHistoryItem(
             fileName: fileName,
@@ -72,60 +109,107 @@ final class HistoryStore: ObservableObject {
             text: text,
             format: format,
             language: language,
-            createdAt: Date()
+            createdAt: Date(),
+            aiSummary: aiSummary
         )
         items.insert(item, at: 0)
         if items.count > maxItems {
             items.removeLast(items.count - maxItems)
         }
-        save()
+        saveAsync()
         return item
     }
 
     func updateText(id: UUID, newText: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         guard items[index].text != newText else { return }
-        items[index].text = newText
-        save()
+        items[index].updateText(newText)
+        saveAsync()
+    }
+
+    func updateSummary(id: UUID, summary: String?) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard items[index].aiSummary != summary else { return }
+        items[index].aiSummary = summary
+        saveAsync()
     }
 
     func delete(id: UUID) {
         items.removeAll { $0.id == id }
-        save()
+        saveAsync()
+    }
+
+    func delete(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        items.removeAll { ids.contains($0.id) }
+        saveAsync()
     }
 
     func clearAll() {
         items.removeAll()
-        save()
+        saveAsync()
     }
 
     func openInFinder() {
-        if !FileManager.default.fileExists(atPath: fileURL.path) {
-            save()
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        } else {
+            NSWorkspace.shared.open(fileURL.deletingLastPathComponent())
         }
-        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+    }
+
+    func flushSync() {
+        let snapshot = items
+        let url = fileURL
+        ioQueue.sync {
+            Self.writeSnapshot(snapshot, to: url)
+        }
     }
 
     private func load() {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            items = []
+            return
+        }
         guard let raw = try? Data(contentsOf: fileURL) else {
+            historyLogger.error("Failed to read history.json")
+            loadWarning = "Failed to read history.json"
             items = []
             return
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([TranscriptionHistoryItem].self, from: raw) {
-            items = decoded
-        } else {
+        do {
+            items = try decoder.decode([TranscriptionHistoryItem].self, from: raw)
+        } catch {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backupURL = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("history.corrupt-\(stamp).json")
+            try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+            historyLogger.error("Corrupt history.json backed up to \(backupURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            loadWarning = "history.json was corrupted and backed up to \(backupURL.lastPathComponent)"
             items = []
         }
     }
 
-    private func save() {
+    private func saveAsync() {
+        let snapshot = items
+        let url = fileURL
+        ioQueue.async {
+            Self.writeSnapshot(snapshot, to: url)
+        }
+    }
+
+    nonisolated private static func writeSnapshot(_ snapshot: [TranscriptionHistoryItem], to url: URL) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        if let encoded = try? encoder.encode(items) {
-            try? encoded.write(to: fileURL, options: .atomic)
+        do {
+            let encoded = try encoder.encode(snapshot)
+            try encoded.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            historyLogger.error("Failed to save history.json: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

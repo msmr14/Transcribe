@@ -1,0 +1,9 @@
+"app.name" = "Transcribe";
+"menu.transcription" = "Transcription";
+"menu.history" = "Transcription History";
+"menu.settings" = "Settings…";
+"action.open_file" = "Open File…";
+"action.record_voice" = "Record Voice";
+"action.copy" = "Copy";
+"action.save" = "Save Result…";
+"action.cancel" = "Cancel";
