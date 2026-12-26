@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.1 — 2026-12-26
+
+### Performance & Responsiveness
+- **Eliminated History inspector open lag**:
+  - Replaced `TranscriptionHistoryItem` diffing in `HistoryView` with lightweight `Equatable` `HistoryRowSummary` + `HistoryRowView` (no 20 KB transcript string diffs per row).
+  - Replaced 125 live SwiftUI relative-date formatter timers with a single shared `RelativeDateTimeFormatter` cached on open.
+  - Moved History search filtering off `@MainActor` (100 ms debounce + background `Task`).
+  - Removed redundant `.scrollEdgeEffectStyle(.soft)` stacking inside the inspector list and deferred `commitEdits` via `Task.yield()` so the inspector slide-in starts with zero hitch.
+- **Eliminated SwiftUI invalidation storms**:
+  - Removed unused `@ObservedObject` subscriptions on `history` and `vocabulary` from `ContentView`.
+  - Split `AudioRecorder.meter` (`MicLevelModel`) and `NativeSpeechService.preview` (`LivePreviewModel`) into isolated leaf views so 80 ms mic ticks and streaming live text updates never invalidate `ContentView` or `TranscribeApp`.
+  - Moved `VocabularyStore.learnAsync()` diffing off `@MainActor` and guarded `scheduleAutoSave()` against programmatic text loads.
+
 ## 2.1.0 — 2026-12-26
 
 ### Performance

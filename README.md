@@ -7,7 +7,7 @@ Minimalist native macOS 27.2+ (Liquid Glass) speech-to-text app. Runs **100% loc
 
 ## Install (Free Download)
 
-1. Download `Transcribe-2.1.0-arm64.dmg` from [GitHub Releases](https://github.com/msmr14/Transcribe/releases/latest) and drag **Transcribe.app** to **Applications**.
+1. Download `Transcribe-2.1.1-arm64.dmg` from [GitHub Releases](https://github.com/msmr14/Transcribe/releases/latest) and drag **Transcribe.app** to **Applications**.
 2. Because this open-source build is ad-hoc signed (no paid Apple Developer ID), clear Gatekeeper quarantine once:
    ```zsh
    xattr -cr /Applications/Transcribe.app

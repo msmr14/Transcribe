@@ -4,6 +4,16 @@ import os
 
 private let historyLogger = Logger(subsystem: "com.local.TranscribeApp", category: "History")
 
+/// Lightweight, Equatable row projection so SwiftUI List never diffs 20 KB transcript strings.
+struct HistoryRowSummary: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let fileName: String
+    let previewText: String
+    let formatLabel: String
+    let createdAt: Date
+    let hasSourcePath: Bool
+}
+
 struct TranscriptionHistoryItem: Identifiable, Codable, Equatable {
     let id: UUID
     var fileName: String
@@ -54,13 +64,23 @@ struct TranscriptionHistoryItem: Identifiable, Codable, Equatable {
             ?? Self.makePreview(from: text)
     }
 
+    var rowSummary: HistoryRowSummary {
+        HistoryRowSummary(
+            id: id,
+            fileName: fileName,
+            previewText: previewText,
+            formatLabel: format.displayName,
+            createdAt: createdAt,
+            hasSourcePath: !(sourcePath?.isEmpty ?? true)
+        )
+    }
+
     mutating func updateText(_ newText: String) {
         text = newText
         previewText = Self.makePreview(from: newText)
     }
 
     static func makePreview(from text: String) -> String {
-        // Slice prefix before collapsing whitespace so huge transcripts stay cheap
         let slice = text.prefix(400)
         return slice
             .components(separatedBy: .whitespacesAndNewlines)
@@ -78,8 +98,11 @@ struct TranscriptionHistoryItem: Identifiable, Codable, Equatable {
 
 @MainActor
 final class HistoryStore: ObservableObject {
-    @Published private(set) var items: [TranscriptionHistoryItem] = []
+    @Published private(set) var rows: [HistoryRowSummary] = []
     @Published var loadWarning: String?
+
+    private(set) var items: [TranscriptionHistoryItem] = []
+    private var itemsByID: [UUID: Int] = [:]
 
     let fileURL: URL
     private let maxItems = 200
@@ -92,6 +115,16 @@ final class HistoryStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("history.json")
         load()
+    }
+
+    func item(id: UUID) -> TranscriptionHistoryItem? {
+        guard let idx = itemsByID[id], idx < items.count else { return nil }
+        return items[idx]
+    }
+
+    private func rebuildIndex() {
+        itemsByID = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
+        rows = items.map(\.rowSummary)
     }
 
     @discardableResult
@@ -116,19 +149,26 @@ final class HistoryStore: ObservableObject {
         if items.count > maxItems {
             items.removeLast(items.count - maxItems)
         }
+        rebuildIndex()
         saveAsync()
         return item
     }
 
     func updateText(id: UUID, newText: String) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = itemsByID[id], index < items.count else { return }
         guard items[index].text != newText else { return }
         items[index].updateText(newText)
+        if index < rows.count {
+            let newRow = items[index].rowSummary
+            if rows[index] != newRow {
+                rows[index] = newRow
+            }
+        }
         saveAsync()
     }
 
     func updateSummary(id: UUID, summary: String?) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = itemsByID[id], index < items.count else { return }
         guard items[index].aiSummary != summary else { return }
         items[index].aiSummary = summary
         saveAsync()
@@ -136,17 +176,20 @@ final class HistoryStore: ObservableObject {
 
     func delete(id: UUID) {
         items.removeAll { $0.id == id }
+        rebuildIndex()
         saveAsync()
     }
 
     func delete(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         items.removeAll { ids.contains($0.id) }
+        rebuildIndex()
         saveAsync()
     }
 
     func clearAll() {
         items.removeAll()
+        rebuildIndex()
         saveAsync()
     }
 
@@ -166,15 +209,34 @@ final class HistoryStore: ObservableObject {
         }
     }
 
+    /// Runs case-insensitive search off @MainActor over filename + full text, returning matching row IDs.
+    func searchIDs(query: String) async -> Set<UUID> {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Set(rows.map(\.id)) }
+        let entries = items.map { ($0.id, $0.fileName, $0.text) }
+        return await Task.detached(priority: .userInitiated) {
+            var matched = Set<UUID>()
+            for (id, fileName, text) in entries {
+                if fileName.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                    || text.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+                    matched.insert(id)
+                }
+            }
+            return matched
+        }.value
+    }
+
     private func load() {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             items = []
+            rebuildIndex()
             return
         }
         guard let raw = try? Data(contentsOf: fileURL) else {
             historyLogger.error("Failed to read history.json")
             loadWarning = "Failed to read history.json"
             items = []
+            rebuildIndex()
             return
         }
         let decoder = JSONDecoder()
@@ -190,6 +252,7 @@ final class HistoryStore: ObservableObject {
             loadWarning = "history.json was corrupted and backed up to \(backupURL.lastPathComponent)"
             items = []
         }
+        rebuildIndex()
     }
 
     private func saveAsync() {

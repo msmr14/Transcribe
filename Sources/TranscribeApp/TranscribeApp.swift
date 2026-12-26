@@ -404,15 +404,17 @@ struct TranscribeApp: App {
             }
             .disabled(recorder.isRecording)
 
-            if !history.items.isEmpty {
+            if !history.rows.isEmpty {
                 Menu(l10n.recentMenu) {
-                    ForEach(history.items.prefix(5)) { item in
+                    ForEach(history.rows.prefix(5)) { row in
                         Button {
                             openWindow(id: "main")
                             AppDelegate.bringMainWindowToFront()
-                            vm.openHistoryItem(item, vocabulary: vocabulary, history: history)
+                            if let item = history.item(id: row.id) {
+                                vm.openHistoryItem(item, vocabulary: vocabulary, history: history)
+                            }
                         } label: {
-                            Text(item.fileName)
+                            Text(row.fileName)
                         }
                         .disabled(recorder.isRecording || vm.isAIPolishing)
                     }

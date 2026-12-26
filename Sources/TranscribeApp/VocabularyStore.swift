@@ -23,8 +23,8 @@ final class VocabularyStore: ObservableObject {
 
     let fileURL: URL
     private let ioQueue = DispatchQueue(label: "com.local.TranscribeApp.vocabIO", qos: .utility)
-    private static let maxTerms = 200
-    private static let maxReplacements = 500
+    nonisolated private static let maxTerms = 200
+    nonisolated private static let maxReplacements = 500
     private var lastLoadedModDate: Date?
 
     init() {
@@ -186,30 +186,67 @@ final class VocabularyStore: ObservableObject {
         return output
     }
 
+    /// Non-blocking wrapper so UI interactions (opening History, Copy, Save) never stall on diffing.
+    func learnAsync(original: String, edited: String) {
+        guard isEnabled, original != edited else { return }
+        let existing = data
+        Task.detached(priority: .utility) { [weak self] in
+            let updated = Self.computeLearnedData(original: original, edited: edited, from: existing)
+            guard let updated else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.data = updated
+                self.saveAsync()
+            }
+        }
+    }
+
     /// Learns conservatively from explicit user edits on TXT transcripts.
     /// Only saves close spelling/casing fixes (edit distance <= 2) so semantic rewrites never poison future transcripts.
     func learn(original: String, edited: String) {
         guard isEnabled, original != edited else { return }
+        guard let updated = Self.computeLearnedData(original: original, edited: edited, from: data) else { return }
+        data = updated
+        saveAsync()
+    }
 
-        let origTokens = Self.tokenizeWords(original)
-        let editTokens = Self.tokenizeWords(edited)
-        guard !origTokens.isEmpty, !editTokens.isEmpty else { return }
+    nonisolated private static func computeLearnedData(
+        original: String,
+        edited: String,
+        from current: VocabularyData
+    ) -> VocabularyData? {
+        let origTokens = tokenizeWords(original)
+        let editTokens = tokenizeWords(edited)
+        guard !origTokens.isEmpty, !editTokens.isEmpty else { return nil }
 
         // Skip huge wholesale rewrites / pastes
         let countDelta = abs(origTokens.count - editTokens.count)
-        guard countDelta <= max(5, origTokens.count / 10) else { return }
+        guard countDelta <= max(5, origTokens.count / 10) else { return nil }
 
+        var next = current
         var changed = false
+
+        func addTerm(_ term: String) {
+            let cleaned = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleaned.count >= 3 else { return }
+            if !next.terms.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+                next.terms.append(cleaned)
+                if next.terms.count > maxTerms {
+                    next.terms.removeFirst(next.terms.count - maxTerms)
+                }
+            }
+        }
+
         if origTokens.count == editTokens.count {
             for (oldWord, newWord) in zip(origTokens, editTokens) {
                 guard oldWord != newWord, oldWord.count >= 4, newWord.count >= 4 else { continue }
                 let oldLower = oldWord.lowercased()
                 let newLower = newWord.lowercased()
                 let isCasingFix = (oldLower == newLower)
-                let dist = Self.levenshteinDistance(oldLower, newLower)
+                let dist = levenshteinDistance(oldLower, newLower)
                 if isCasingFix || (dist <= 2 && abs(oldWord.count - newWord.count) <= 2) {
-                    data.replacements[oldLower] = newWord
-                    addTermIfNeeded(newWord)
+                    next.replacements[oldLower] = newWord
+                    addTerm(newWord)
                     changed = true
                 }
             }
@@ -219,22 +256,20 @@ final class VocabularyStore: ObservableObject {
                 if case .insert(_, let element, _) = change,
                    element.count >= 4,
                    element.first?.isUppercase == true {
-                    addTermIfNeeded(element)
+                    addTerm(element)
                     changed = true
                 }
             }
         }
 
-        if data.replacements.count > Self.maxReplacements {
-            let overflow = data.replacements.count - Self.maxReplacements
-            for key in data.replacements.keys.sorted().prefix(overflow) {
-                data.replacements.removeValue(forKey: key)
+        if next.replacements.count > maxReplacements {
+            let overflow = next.replacements.count - maxReplacements
+            for key in next.replacements.keys.sorted().prefix(overflow) {
+                next.replacements.removeValue(forKey: key)
             }
         }
 
-        if changed {
-            saveAsync()
-        }
+        return changed ? next : nil
     }
 
     func reset() {
@@ -255,17 +290,6 @@ final class VocabularyStore: ObservableObject {
         let url = fileURL
         ioQueue.sync {
             Self.writeSnapshot(snapshot, to: url)
-        }
-    }
-
-    private func addTermIfNeeded(_ term: String) {
-        let cleaned = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.count >= 3 else { return }
-        if !data.terms.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) {
-            data.terms.append(cleaned)
-            if data.terms.count > Self.maxTerms {
-                data.terms.removeFirst(data.terms.count - Self.maxTerms)
-            }
         }
     }
 

@@ -54,8 +54,13 @@ enum NativeSpeechError: Error, LocalizedError {
 }
 
 @MainActor
+final class LivePreviewModel: ObservableObject {
+    @Published var text: String = ""
+}
+
+@MainActor
 final class NativeSpeechService: ObservableObject {
-    @Published var liveText: String = ""
+    let preview = LivePreviewModel()
     @Published var isTranscribing = false
 
     private var activeTask: Task<String, Error>?
@@ -69,7 +74,7 @@ final class NativeSpeechService: ObservableObject {
         activeTask?.cancel()
         activeTask = nil
         isTranscribing = false
-        liveText = ""
+        preview.text = ""
     }
 
     func transcribe(
@@ -80,7 +85,7 @@ final class NativeSpeechService: ObservableObject {
     ) async throws -> String {
         cancel()
         isTranscribing = true
-        liveText = ""
+        preview.text = ""
         defer {
             isTranscribing = false
             activeTask = nil
@@ -94,7 +99,7 @@ final class NativeSpeechService: ObservableObject {
                 isRu: isRu
             ) { [weak self] partial in
                 Task { @MainActor [weak self] in
-                    self?.liveText = partial
+                    self?.preview.text = partial
                 }
             }
         }

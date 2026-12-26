@@ -394,7 +394,9 @@ final class ContentViewModel: ObservableObject {
     }
 
     func scheduleAutoSave(to history: HistoryStore) {
-        guard hasResult, !isCombinedBatchView, !isAIPolishing, let historyID = currentHistoryID else { return }
+        guard hasResult, !isCombinedBatchView, !isAIPolishing,
+              resultText != originalResultText,
+              let historyID = currentHistoryID else { return }
         let textSnapshot = resultText
         autoSaveTask?.cancel()
         autoSaveTask = Task { @MainActor [weak self] in
@@ -414,7 +416,7 @@ final class ContentViewModel: ObservableObject {
             return
         }
         if resultFormat == .txt {
-            vocabulary.learn(original: originalResultText, edited: resultText)
+            vocabulary.learnAsync(original: originalResultText, edited: resultText)
         }
         if let historyID = currentHistoryID {
             history.updateText(id: historyID, newText: resultText)
@@ -671,10 +673,10 @@ struct ContentView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismissWindow) private var dismissWindow
     @ObservedObject var service: TranscriptionService
-    @ObservedObject var nativeSpeech: NativeSpeechService
+    let nativeSpeech: NativeSpeechService
     @ObservedObject var recorder: AudioRecorder
-    @ObservedObject var vocabulary: VocabularyStore
-    @ObservedObject var history: HistoryStore
+    let vocabulary: VocabularyStore
+    let history: HistoryStore
     @ObservedObject var ai: AIManager
     @ObservedObject var modelManager: ModelManager
     @ObservedObject var vm: ContentViewModel
@@ -947,7 +949,11 @@ struct ContentView: View {
         }
         .onChange(of: vm.isHistoryPresented) { _, presented in
             if presented {
-                vm.commitEdits(to: vocabulary, history: history)
+                // Defer edit commit slightly so the inspector slide-in starts with zero main-thread hitch.
+                Task { @MainActor in
+                    await Task.yield()
+                    vm.commitEdits(to: vocabulary, history: history)
+                }
             }
         }
         .onChange(of: vm.resultText) { _, _ in
@@ -1239,10 +1245,7 @@ struct ContentView: View {
                 .monospacedDigit()
                 .accessibilityLabel(l10n.recordingNow)
 
-            ProgressView(value: Double(recorder.inputLevel), total: 1.0)
-                .progressViewStyle(.linear)
-                .frame(maxWidth: 160)
-                .accessibilityLabel(l10n.micLevelLabel)
+            MicLevelBar(meter: recorder.meter, label: l10n.micLevelLabel)
 
             GlassEffectContainer {
                 HStack(spacing: 10) {
@@ -1331,15 +1334,8 @@ struct ContentView: View {
             .font(.callout)
             .foregroundStyle(.secondary)
 
-            if vm.engine == .appleSpeech && !nativeSpeech.liveText.isEmpty {
-                ScrollView {
-                    Text(nativeSpeech.liveText)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxWidth: 420, maxHeight: 96)
-                .padding(.horizontal, 20)
+            if vm.engine == .appleSpeech {
+                NativeLivePreviewView(preview: nativeSpeech.preview)
             }
 
             Button(l10n.cancel) {
@@ -1636,6 +1632,37 @@ struct ContentView: View {
         }
         let preview = items.prefix(3).joined(separator: "\n")
         return "\(preview)\n\(l10n.andMore(items.count - 3))"
+    }
+}
+
+/// Isolated leaf view so 80 ms mic metering updates never invalidate ContentView or TranscribeApp.
+private struct MicLevelBar: View {
+    @ObservedObject var meter: MicLevelModel
+    let label: String
+
+    var body: some View {
+        ProgressView(value: Double(meter.level), total: 1.0)
+            .progressViewStyle(.linear)
+            .frame(maxWidth: 160)
+            .accessibilityLabel(label)
+    }
+}
+
+/// Isolated leaf view so streaming Apple Speech updates never invalidate ContentView or TranscribeApp.
+private struct NativeLivePreviewView: View {
+    @ObservedObject var preview: LivePreviewModel
+
+    var body: some View {
+        if !preview.text.isEmpty {
+            ScrollView {
+                Text(preview.text)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: 420, maxHeight: 96)
+            .padding(.horizontal, 20)
+        }
     }
 }
 

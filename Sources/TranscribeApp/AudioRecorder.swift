@@ -3,11 +3,16 @@ import AVFoundation
 import AppKit
 
 @MainActor
+final class MicLevelModel: ObservableObject {
+    @Published var level: Float = 0
+}
+
+@MainActor
 final class AudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     @Published var isRecording = false
     @Published var recordingStartedAt: Date?
     @Published var isPermissionDenied = false
-    @Published var inputLevel: Float = 0
+    let meter = MicLevelModel()
 
     private var recorder: AVAudioRecorder?
     private var currentURL: URL?
@@ -85,7 +90,7 @@ final class AudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
                 let db = rec.averagePower(forChannel: 0)
                 // Normalize -55 dB ... -5 dB -> 0.0 ... 1.0
                 let normalized = max(0, min(1, (db + 55) / 50))
-                self.inputLevel = normalized
+                self.meter.level = normalized
                 try? await Task.sleep(for: .milliseconds(80))
             }
         }
@@ -94,7 +99,7 @@ final class AudioRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     private func stopMetering() {
         meteringTask?.cancel()
         meteringTask = nil
-        inputLevel = 0
+        meter.level = 0
     }
 
     func stopRecording() -> URL? {
